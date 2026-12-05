@@ -423,37 +423,74 @@ py -3 tests/verify_runtime_tmpdir.py          # 自解包目录回归闸门
 set QT_QPA_PLATFORM=offscreen && dist\ChapFlow.exe --selftest
 ```
 
-### 7.1 单文件 exe 的自解包目录必须固定（2026-12-05 修，别改回 None）
+### 7.1 单文件 exe 的解包目录必须落在 LocalLow（2026-12-05 实验定死）
 
-**症状**：exe 双击或命令行启动都弹一个只有 OK 的对话框 —— Could not create temporary directory!
-退出码 -1，stdout / stderr 全空。这个弹窗来自 PyInstaller 引导器的 C 代码，发生在 Python
-解释器启动之前，所以既没有 traceback 也没有日志，用户只会看到「双击没反应」。
+**症状**：exe 双击或命令行启动弹一个只有 OK 的对话框 —— `Could not create temporary directory!`，
+退出码 -1，stdout / stderr 全空。弹窗来自 PyInstaller 引导器的 C 代码，发生在 Python 解释器
+启动之前，所以没有 traceback、没有日志，用户只看到「双击没反应」。
 
-**两个独立的原因，任一都能触发**：
+#### 真根因：**完整性级别（MIC）**，不是火绒
 
-1. **火绒 HIPS 规则**（本次实际踩到的）：火绒的 `sysdiag.sys` 对「向 Temp 目录写 PE」
-   有独立拦截规则。PyInstaller onefile 默认把自身解包到 `%TEMP%\_MEIxxxx`，正好命中。
-   这条规则不进 Defender 事件日志、也没有可见开关，排查成本极高。
-2. **%TEMP% 随权限变**：管理员身份运行时它会指到 `C:\WINDOWS\TEMP`，那个目录允许
-   普通用户建目录、却不允许删除，引导器管理不了自己的解包目录。
+Windows 强制完整性控制规定：**低完整性进程不能往中等完整性的目录写**。用户的 exe 放在
+`%USERPROFILE%\Downloads`，而该目录带标签
 
-**修法**：给 `runtime_tmpdir` 一个与权限、杀软策略都无关的固定位置。
+```
+Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)
+```
+
+进程从那里启动就**继承低完整性级别**，之后在 `%LOCALAPPDATA%`（无 Low 标签 = Medium）
+里 `CreateDirectory` 一律被拒 —— 引导器报的正是那句通用文案。以管理员启动是 High IL，
+可以往下写，所以「提权启动一次就正常」；退回普通权限从 Downloads 启动又坏。用户观察到的
+现象与此完全一致。
+
+**实测（同一份 exe 字节，只换存放目录）**：
+
+| 宿主目录 | 完整性标签 | `--selftest` |
+|---|---|---|
+| `Desktop` | 无（Medium） | rc=0 ✅ |
+| `Downloads` | `Low Mandatory Level` | rc=-1 ❌ `Could not create temporary directory!` |
+
+#### 修法
 
 ```python
 # build_exe.py
-RUNTIME_TMPDIR = r"%LOCALAPPDATA%\ChapFlow-runtime"
+RUNTIME_TMPDIR = r"%USERPROFILE%\AppData\LocalLow\ChapFlow\Runtime"
 ```
 
-三条约束，缺一不可：
+`%USERPROFILE%\AppData\LocalLow` 是 Windows 专门给低完整性进程用的目录，**出厂即带
+Low 标签 + (NW)**，因此低 / 中 / 高完整性三档全能写（完整性只禁「往上写」，不禁「往下写」）。
 
-- **不在 Temp 下**：火绒拦的就是「向 Temp 写 PE」，放 Temp 下等于没修。
-- **必须是单层**：引导器用 `CreateDirectory` 而不是递归建目录。写成
-  `%LOCALAPPDATA%\ChapFlow\runtime` 时，若 `%LOCALAPPDATA%\ChapFlow` 不存在，
-  会报 `failed to create runtime-tmpdir path … CreateDirectory: The system cannot find the
-  path specified.` 然后同样弹窗。FileCat 能写两层是因为它的配置目录先建好了，
-  新装的机器上一样会挂。
-- **用 `%VAR%` 而不是绝对路径**：引导器会调 `ExpandEnvironmentStringsW` 展开，
+四条约束：
+
+- **必须落在 LocalLow**：这是唯一低完整性也能写的位置。`%LOCALAPPDATA%`、
+  `%USERPROFILE%` 本身都没有 Low 标签，从 Downloads 启动时写不进 —— 正是本 bug 的
+  伪装形态。
+- **不在 Temp 下**：`%TEMP%` 的值随权限漂（管理员下变 `C:\WINDOWS\TEMP`），且杀软
+  对「向 Temp 写 PE」有额外规则。放 Temp 下等于没修。
+- **用 `%VAR%` 而不是绝对路径**：引导器调 `ExpandEnvironmentStringsW` 展开，
   同一个 exe 换机器 / 换账号也能用。
+- **层数不限**：早先「引导器不递归建目录、只能单层」的结论是**错的**。
+  `pyi_utils_win32.c` 的 `_pyi_create_runtime_tmpdir()` 对路径里每个 `\` 各调一次
+  `CreateDirectoryW`，多级路径正常。FileCat 的 `%LOCALAPPDATA%\FileCat\runtime`
+  写法本身没问题（它的问题同样只是 LocalLow vs Local 的完整性差异）。
+
+#### 决策表（以后再遇到这个弹窗，按此二分）
+
+1. 弹窗里**只有** `Could not create temporary directory!` → 先看 exe 放在哪。
+   放在 Downloads / 任何带 `Low Mandatory Level` 的目录 → 就是本 bug，检查
+   `RUNTIME_TMPDIR` 是否落在 LocalLow。
+2. 弹窗前面还有 `LOADER: failed to create runtime-tmpdir path <P>!` → 路径本身
+   建不出来（`runtime_tmpdir` 已生效但目标不可用）。看后面的 Win32 原因：
+   `Access is denied` = 权限/完整性；`The system cannot find the path specified` =
+   路径含有不存在的盘符或非法字符。
+3. 完全没有 `failed to create runtime-tmpdir path` 前缀 → `runtime_tmpdir` 是
+   `None`（旧 build），走了 `%TEMP%`。
+
+判据提取（不用跑程序）：
+
+```bash
+python -c "import re;d=open(r'dist/ChapFlow.exe','rb').read();m=re.search(rb'pyi-runtime-tmpdir ([\x20-\x7e]{0,90})',d);print(m.group(1).split(b chr(0))[0] if m else 'NONE')"
+```
 
 **打包入口改成 `build_exe.py`**（原来的 `build_exe.bat` 直接调 PyInstaller，
 命令行没有 `--runtime-tmpdir` 会丢掉这个设置）。`.spec` 由脚本生成、入库可审阅：
@@ -483,10 +520,12 @@ python -m PyInstaller --noconfirm --clean --onefile --console --debug bootloader
    `VersionInfo.FileVersion` 与 `__version__` 一致。
 3. 不要用 `TEMP=<某路径>` 去「绕过」报错——修好之后本来就不该依赖 %TEMP%，
    用覆盖去让它「能跑」等于把坑重新藏起来。
+4. **必须从带 `Low Mandatory Level` 标签的目录再跑一次**（`Downloads` 就是现成的）：
+   这是用户真实的失败场景，只在 Desktop 验证会漏掉整个完整性级别问题。
 
-**开发环境的干扰项（别误判成产品 bug）**：某些沙箱工作区目录带 `Low Mandatory Level` 标签，
-子进程继承低完整性级别后连 `%LOCALAPPDATA%` 都写不了，报 `CreateDirectory: Access is denied`。
-用 `icacls <目录>` 能看出来：
+**这不再是「开发环境干扰项」，而是本产品的核心约束**：`Downloads`、沙箱工作区等目录带
+`Low Mandatory Level` 标签，子进程继承低完整性级别后写不进 `%LOCALAPPDATA%`。
+这正是 §7.1 那个 bug 的成因，所以解包目录必须落在 LocalLow。用 `icacls <目录>` 能看出来：
 
 ```
 Everyone:(CI)(DENY)(DC)
@@ -529,9 +568,9 @@ gh release create vX.Y.Z <工作区外的 exe> -R <owner>/<repo> \
 | 症状 | 排查方向 |
 |---|---|
 | `ChapFlow.bat` 报「找不到 Python with PySide6」 | 脚本会依次试 `py -3`、`python`、`%LOCALAPPDATA%\Python\pythoncore-*`；手动跑 `python src\chapflow_gui.py` 看真实报错 |
-| exe 启动只弹「Could not create temporary directory!」 | 见 §7.1：`runtime_tmpdir` 没设或设错了（默认走 `%TEMP%`，火绒会拦「向 Temp 写 PE」）。跑 `tests/verify_runtime_tmpdir.py` 确认 |
-| exe 启动弹「failed to create runtime-tmpdir path … The system cannot find the path specified」 | 解包目录写成了两层（如 `%LOCALAPPDATA%\ChapFlow\runtime`），引导器不会递归建父目录。改单层 |
-| exe 启动弹「… CreateDirectory: Access is denied」 | exe 放在带 `Low Mandatory Level` 标签的目录里（沙箱常见），复制到普通目录再跑 |
+| exe 启动只弹「Could not create temporary directory!」 | 见 §7.1。**先看 exe 放在哪**：在 `Downloads` 等带 `Low Mandatory Level` 的目录里，进程继承低完整性，写不进 `%LOCALAPPDATA%` → 解包目录必须是 `%USERPROFILE%\AppData\LocalLow\...`。跑 `tests/verify_runtime_tmpdir.py` 确认 |
+| exe 启动弹「failed to create runtime-tmpdir path … Access is denied」 | `runtime_tmpdir` 已生效但目标不可写：要么落在 Medium-IL 目录而进程是 Low-IL（改 LocalLow），要么目标被 ACL 拒绝 |
+| exe 启动弹「failed to create runtime-tmpdir path … The system cannot find the path specified」 | 路径含不存在的盘符或非法字符。**不是**层数问题——引导器会逐级建父目录（见 §7.1 第四条约束） |
 | GUI 测试在 CI 里退出码非 0 但断言全绿 | 见 §6.8：检查是否又有人删掉了收尾清理 |
 | 导出后阅读器乱码 | XML 声明编码是否被 `_fix_xml_decl()` 改写；有没有用 `replace` 解码 |
 | 保存报「目标文件正被其它程序占用」 | `_atomic_replace()` 重试 5 次仍失败；关掉占用程序（杀毒/预览） |

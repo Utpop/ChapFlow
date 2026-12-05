@@ -1,22 +1,29 @@
 # -*- coding: utf-8 -*-
-r"""tests/verify_runtime_tmpdir.py —— 单文件 exe 的自解包目录必须固定。
+r"""tests/verify_runtime_tmpdir.py —— 单文件 exe 的自解包目录必须是「低完整性可写」的位置。
 
-背景：PyInstaller 默认把自身解包到 %TEMP%。有两个独立的坑，任一个都会让
-引导器在 Python 解释器启动之前弹出 "Could not create temporary directory!"
-（那时没有 traceback、没有日志，用户只看到「双击没反应」）：
+真实根因（2026-12-05 实验定死，见 build_exe.py 的 RUNTIME_TMPDIR 注释）：
+Windows 的强制完整性控制（MIC）禁止低完整性进程往中等完整性目录写。用户的 exe
+常放在 %USERPROFILE%\Downloads，该目录带
 
-  1. %TEMP% 的值随进程权限变。管理员身份下会指到 C:\WINDOWS\TEMP ——
-     那个目录允许普通用户建目录、却不允许删除，引导器管理不了自己的解包目录。
-  2. 火绒（sysdiag.sys）对「向 Temp 目录写 PE」有独立 HIPS 规则。即使 %TEMP%
-     完全可写，解包 exe 也可能被拦。这条规则不进 Defender 事件日志、也没有
-     可见开关，排查成本极高（FileCat 项目已经踩过，见那边的 RUNTIME_TMPDIR）。
+    Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)
 
-本脚本守四条：
-  1. build_exe.py 定义了 RUNTIME_TMPDIR，指向 %LOCALAPPDATA% 下，且不是 %TEMP%；
-  2. 它不落在任何 Temp 目录下（火绒规则针对的就是向 Temp 写 PE）；
-  3. 生成的 ChapFlow.spec 里 runtime_tmpdir 用的是它，不是 None；
-  4. 用 %VAR% 写法而不是绝对路径 —— 引导器会 ExpandEnvironmentStringsW 展开，
-     换机器 / 换账号也能用。
+进程从那里启动就继承低完整性，于是在 %LOCALAPPDATA%（无 Low 标签）里
+CreateDirectory 一律被拒绝，引导器只吐一句通用文案
+
+    Could not create temporary directory!
+
+这句在 Python 解释器启动之前打印，没有 traceback、没有日志。
+以管理员启动是 High IL，能往下写 → 「提权一次就好」，退回普通权限又坏。
+
+所以解包目录必须落在 %USERPROFILE%\AppData\LocalLow —— 出厂即带 Low 标签 +
+(NW)，低/中/高完整性都能写。
+
+本脚本守五条：
+  1. 定义了 RUNTIME_TMPDIR，且指向 LocalLow；
+  2. 不是 %TEMP% / %TMP%（那个值随权限漂，管理员下变成 C:\WINDOWS\TEMP）；
+  3. 用 %VAR% 写法（引导器 ExpandEnvironmentStringsW 展开，换机器/账号可用）；
+  4. 生成的 .spec 里 runtime_tmpdir 用的就是它，不是 None；
+  5. 不是裸 %USERPROFILE% 或 %LOCALAPPDATA%（那两个没有 Low 标签，低完整性写不进）。
 """
 import os
 import re
@@ -42,23 +49,28 @@ def main():
     check(bool(tmpdir), "定义了 RUNTIME_TMPDIR：%r" % (tmpdir,))
     if not tmpdir:
         return
-    up = tmpdir.upper()
-    check("LOCALAPPDATA" in up, "指向 %%LOCALAPPDATA%% 下（当前用户可读写）：%s" % tmpdir)
+
+    up = tmpdir.upper().replace("/", "\\")
+
+    # 1. 必须落在 LocalLow：这是 Windows 专门给低完整性进程的目录，
+    #    出厂就带 Low 标签 + (NW)，低/中/高完整性三档都能写。
+    check("LOCALLOW" in up,
+          "落在 %%USERPROFILE%%\\AppData\\LocalLow（低完整性可写）：%s" % tmpdir)
+
+    # 2. 不能是 %TEMP% / %TMP%：值随权限漂，管理员下变成不可删的 C:\WINDOWS\TEMP。
     check("%TEMP%" not in up and "%TMP%" not in up,
           "不依赖 %%TEMP%%（它会随权限变到 C:\\WINDOWS\\TEMP）：%s" % tmpdir)
-    check("\\TEMP" not in up.rstrip("\\") and not up.rstrip("\\").endswith("TEMP"),
-          "不落在 Temp 目录下（火绒会对向 Temp 写 exe 拦截）：%s" % tmpdir)
+
+    # 3. 用环境变量，不写死绝对路径。
     check(":" not in tmpdir,
-          "用环境变量而不是绝对路径（引导器会展开，换机器/账号也能用）：%s" % tmpdir)
-    # 引导器用 CreateDirectory 而不是递归建目录：父目录不存在时会报
-    # "failed to create runtime-tmpdir path … The system cannot find the path
-    # specified." 然后弹窗退出。所以解包目录必须**直接**挂在 LOCALAPPDATA 下，
-    # 不能是 %LOCALAPPDATA%\ChapFlow\runtime 这种两层的写法。
-    # 引导器用 CreateDirectory 而不递归：父目录必须已存在。
-    # 唯一「一定存在 + 一定可写 + 不在 Temp 下」的目录就是 %LOCALAPPDATA% 本身。
-    rel = tmpdir.upper().replace("%LOCALAPPDATA%", "").strip("\\")
-    check(rel == "",
-          "就是 %%LOCALAPPDATA%% 本身（唯一保证存在且可写、又不在 Temp 下的目录）：%s" % tmpdir)
+          "用环境变量而不是绝对路径（引导器会展开，换机器/账号可用）：%s" % tmpdir)
+
+    # 4. 不能是裸的 %USERPROFILE% 或 %LOCALAPPDATA%：那两个没有 Low 标签，
+    #    低完整性进程写不进去 —— 正是本 bug 的伪装形态，必须挡住。
+    stripped = up.strip("\\")
+    for bare in ("%USERPROFILE%", "%LOCALAPPDATA%", "%APPDATA%"):
+        check(stripped != bare,
+              "不是裸的 %s（它没有 Low 标签，低完整性写不进）：%s" % (bare, tmpdir))
 
     print("== 2. spec 里确实是这个值 ==")
     src = open(os.path.join(ROOT, "build_exe.py"), encoding="utf-8").read().replace("\r\n", "\n")
@@ -76,7 +88,8 @@ def main():
         if m:
             value = m.group(1).strip().rstrip(",")
             check(value != "None", ".spec 里不是 None：%s" % value)
-            check("LOCALAPPDATA" in value.upper(), ".spec 里指向 %%LOCALAPPDATA%%：%s" % value)
+            check("LocalLow" in value,
+                  ".spec 里指向 LocalLow：%s" % value)
     else:
         print("  ..   还没有 ChapFlow.spec（没打过包），跳过此项")
 

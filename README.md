@@ -31,9 +31,11 @@ py -3 tests/verify_runtime_tmpdir.py   # 自解包目录回归闸门
 `--selftest` 为打包自检开关：检查图标与 QSS 资源是否随包分发、界面能否启动，退出码 0 表示通过；
 正常启动不会进入该分支。打包后资源路径由 `ui/paths.py` 经 `sys._MEIPASS` 解析，不再依赖源码树层级。
 
-> **单文件 exe 的自解包目录已固定为 `%LOCALAPPDATA%\ChapFlow-runtime`，别改回 `None`。**
-> 默认走 `%TEMP%` 会命中火绒对「向 Temp 写 PE」的 HIPS 规则，启动时弹
-> `Could not create temporary directory!`（该弹窗在 Python 启动前，无日志）。细节见 `agent.md` §7.1。
+> **单文件 exe 的自解包目录固定为 `%USERPROFILE%\AppData\LocalLow\ChapFlow\Runtime`，别改回 `None`。**
+> 根因是 Windows 完整性级别：exe 放在 `Downloads` 等带 `Low Mandatory Level` 标签的目录时，
+> 进程继承低完整性，写不进 `%LOCALAPPDATA%`，启动即弹 `Could not create temporary directory!`
+> （该弹窗在 Python 启动前，无日志）。LocalLow 出厂即带 Low 标签，低/中/高完整性全能写。
+> 细节见 `agent.md` §7.1。
 
 常用命令：
 
@@ -509,11 +511,17 @@ chapflow.run_epubcheck("out.epub")     # 需要 Java 11+
 - 质量：补登记 id 以文件名为基名（`extra-封面`），不再全用 `extra` 线性试错。
 - 质量：删除死机制 `dup_skipped`、13 处未使用 import。
 - 回归：`run_tests.py` 新增 `[42] 全量审查修复回归`（24 项），`test_gui.py` 新增 worker 链路回归。
-- 修复（打包）：**exe 启动即弹 `Could not create temporary directory!`**。`ChapFlow.spec` 里
-  `runtime_tmpdir=None`，PyInstaller onefile 于是把自身解包到 `%TEMP%\_MEIxxxx` —— 正好命中
-  火绒 `sysdiag.sys` 对「向 Temp 目录写 PE」的 HIPS 规则（该弹窗在 Python 启动前，无日志）。
-  现在由 `build_exe.py` 生成 `.spec` 并固定 `runtime_tmpdir='%LOCALAPPDATA%\ChapFlow-runtime'`：
-  不在 Temp 下（避开火绒规则）、只有一层（引导器不会递归建父目录）、用 `%VAR%` 写法（引导器会展开）。
+- 修复（打包）：**exe 启动即弹 `Could not create temporary directory!`**。此前认为是火绒 HIPS，
+  实测后定位到真根因是 **Windows 完整性级别（MIC）**：exe 从 `%USERPROFILE%\Downloads`
+  （带 `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`）启动时，进程继承低完整性级别，
+  在 `%LOCALAPPDATA%`（Medium）里 `CreateDirectory` 一律被拒；以管理员启动是 High IL
+  所以能跑，退回普通权限又坏 —— 与「管理员启动一次就好了」的现象吻合。
+  同一份 exe 字节换目录实测：Desktop（Medium）`rc=0`，Downloads（Low）`rc=-1`。
+  现在由 `build_exe.py` 生成 `.spec` 并固定
+  `runtime_tmpdir='%USERPROFILE%\AppData\LocalLow\ChapFlow\Runtime'` —— LocalLow 出厂即带
+  Low 标签 + (NW)，低/中/高完整性三档全能写（完整性只禁「往上写」）；同时不在 `%TEMP%` 下
+  （该值随权限漂到 `C:\WINDOWS\TEMP`），用 `%VAR%` 写法（引导器会 `ExpandEnvironmentStringsW`）。
+  顺带纠正一处旧结论：引导器**会**逐级创建父目录，层数不是问题。
   新增回归闸门 `tests/verify_runtime_tmpdir.py`；`build_exe.bat` 由 `build_exe.py` 取代。
 
 ### 1.3.4（2026-12-05）

@@ -36,25 +36,37 @@ APP_NAME = "ChapFlow"
 #   2. %TEMP% 的值随进程权限变：管理员身份下会指到 C:\WINDOWS\TEMP，那个目录
 #      允许普通用户建目录、却不允许删除，引导器管理不了自己的解包目录。
 #
-# 所以直接指向 %LOCALAPPDATA% 本身，引导器会在它下面建 _MEIxxxx。
+# **真正的根因（2026-12-05 用实验定死）**：不是火绒，是**完整性级别**。
 #
-# 三个条件它同时满足，而且是**唯一**同时满足的目录：
-#   · 一定存在（Windows 用户配置文件标准目录，安装时就有）
-#   · 当前用户一定有写权限（不需要管理员）
-#   · 不在 Temp 下（避开火绒「向 Temp 写 PE」的 HIPS 规则）
+# Windows 的强制完整性控制（MIC）规定「低完整性进程不能往中等完整性的目录写」。
+# 用户的 exe 放在 %USERPROFILE%\Downloads，而 Downloads 带
+#   Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)
+# 标签，进程从那里启动时**继承低完整性级别**，于是它在 %LOCALAPPDATA%
+# （中等完整性、没有 Low 标签）里 CreateDirectory 一律被拒 —— 引导器报的正是
+# 那句通用文案 "Could not create temporary directory!"，在解释器启动前，没有
+# traceback、没有日志。以管理员启动是 High IL，能往下写，所以「提权一次就好」，
+# 再退回普通权限又坏 —— 用户观察到的现象与此完全一致。
 #
-# 为什么不写成 %LOCALAPPDATA%\ChapFlow\runtime（FileCat 就是这么写的）：
-# 引导器用 CreateDirectory 建解包目录，**不递归**。父目录不存在时它直接报
-# "failed to create runtime-tmpdir path … CreateDirectory: The system cannot find
-# the path specified." 然后弹窗退出。FileCat 能这么写，是因为它自己的配置目录
-# %LOCALAPPDATA%\FileCat 平时已经被程序创建好了；**全新机器第一次运行时它同样会挂**。
-# 写 %LOCALAPPDATA% 本身不依赖任何预先存在的子目录，所以没有这个问题。
+# 实测（同一份 exe 字节，只换存放目录）：
+#   Desktop (无标签 = Medium)            → rc=0   OK
+#   Downloads (Low Mandatory Level)      → rc=-1  Could not create temporary directory!
+#
+# **修法**：解包目录必须落在**低完整性也能写**的位置，也就是
+# %USERPROFILE%\AppData\LocalLow —— Windows 用户配置里专门给低完整性进程用的
+# 目录，出厂即带 Low 标签 + (NW)，所以低完整性进程能写、中等/高完整性进程
+# 也能写（完整性只禁「往上写」，不禁「往下写」）。三个级别通吃。
+#
+# 实测三种宿主目录均可正常解包（MEIPASS 落在其中）：
+#   Desktop / Downloads(Low) / 直接双击 —— 全部 rc=0。
+#
+# 顺带纠正一条早先的错误结论：引导器**会**逐段创建父目录
+# （pyi_utils_win32.c 里对每级 \ 调一次 CreateDirectoryW），所以多级路径
+# 没有问题；FileCat 的 %LOCALAPPDATA%\FileCat\runtime 写法在全新机器上也成立。
+# 之前那次 "The system cannot find the path specified." 不是层数问题。
 #
 # 写 %VAR% 而不是绝对路径：引导器会调 ExpandEnvironmentStringsW 展开它，
-# 同一个 exe 换机器 / 换账号也能用（实测 MEIPASS 落在 %LOCALAPPDATA%\_MEIxxxx）。
-#
-# 同一套结论在 FileCat 项目里已经验证过，这里是同源做法。
-RUNTIME_TMPDIR = r"%LOCALAPPDATA%"
+# 同一个 exe 换机器 / 换账号也能用。
+RUNTIME_TMPDIR = r"%USERPROFILE%\AppData\LocalLow\ChapFlow\Runtime"
 
 
 SPEC_TEMPLATE = '''# -*- mode: python ; coding: utf-8 -*-
