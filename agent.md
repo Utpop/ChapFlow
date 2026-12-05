@@ -422,13 +422,78 @@ build_exe.bat                                 # → dist\ChapFlow.exe（含 --se
 set QT_QPA_PLATFORM=offscreen && dist\ChapFlow.exe --selftest
 ```
 
+### 7.1 打包产物必须在工作区之外验证（2026-12-05 踩过的坑）
+
+**症状**：exe 双击或命令行启动都弹一个只有 OK 的对话框 —— Could not create temporary directory!
+退出码 -1，stdout / stderr 全空。同一份 exe 复制到别的目录就一切正常，因此极易误判成杀毒软件拦截。
+
+**真正原因**：PyInstaller onefile 启动时要把自身解压到 `%TEMP%\_MEIxxxx`。
+如果 exe 所在目录带着沙箱 ACL（开发环境常见），子进程会继承受限的完整性级别，
+在 TEMP 里建目录被拒，bootloader 直接弹窗退出。用 `icacls <目录>` 能看到这类标记：
+
+```
+Everyone:(CI)(DENY)(DC)                              ← 拒绝删除子项
+Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)     ← 低完整性，禁止写
+```
+
+**定位方法**：用 `--console --debug bootloader` 重新打一份调试版，它会把 bootloader 的每一步
+打到控制台，最后一行就是 `[ERROR] Could not create temporary directory!`。比反复猜杀毒软件快得多：
+
+```bash
+python -m PyInstaller --noconfirm --clean --onefile --console --debug bootloader \
+    --name CFDbg --icon assets/chapflow.ico --add-data "assets;assets" \
+    --paths src --hidden-import PySide6.QtSvg --collect-submodules ui \
+    src/chapflow_gui.py
+```
+
+**规则**：
+
+1. `dist/` 里的产物只当作「构建输出」，**发布前必须复制到工作区外的普通目录**再验证。
+2. 验证三件套：`--selftest`（资源随包分发）、GUI 启动冒烟（启动后 6 秒仍在运行）、
+   `VersionInfo.FileVersion` 与 `__version__` 一致。
+3. 不要用 `TEMP=<工作区内路径>` 去「绕过」这个报错——那只是把问题藏起来，
+   用户机器上不会有这个覆盖，真实产物照样会挂。
+4. 同理，测试脚本里 `tempfile.mkdtemp()` 在受限目录下会抛 `PermissionError`，
+   那是环境问题不是产品 bug；跑套件用 `_research/run_suite.py` 垫片即可。
+
+### 7.2 发布流程（v1.3.3 起的实际做法）
+
+仓库工作副本可能不在 `.git` 里（解压/沙箱环境），发布前先确认：
+
+```bash
+git rev-parse --is-inside-work-tree      # 不是仓库就 clone 一份到工作区外
+gh auth status                           # 需要 repo scope
+```
+
+然后在 clone 里同步源码（排除 `_research/`、`build/`、`dist/`、`__pycache__/`），
+跑完整套件，再走三步：
+
+```bash
+git add -A && git commit -F - <<'MSG'
+release: vX.Y.Z —— <一句话主题>
+...
+MSG
+git push origin main
+git tag -a vX.Y.Z -m 'vX.Y.Z —— <一句话主题>' && git push origin vX.Y.Z
+gh release create vX.Y.Z <工作区外的 exe> -R <owner>/<repo> \
+    --title 'vX.Y.Z' --notes-file <release-notes>.md
+```
+
+发布后回验：`gh release view vX.Y.Z --json assets` 看文件名与大小，
+下载回来在**工作区外**跑一次 `--selftest`（下载目录同样不能在受限 ACL 下）。
+
+提交信息格式沿用 `release: vX.Y.Z —— <主题>`，正文按「数据正确性 / 功能失效 / 并发与 IO /
+性能 / 质量 / 回归 / 文档」分节，每节写清「改了什么 + 为什么 + 怎么验证」。
+
 | 症状 | 排查方向 |
 |---|---|
 | `ChapFlow.bat` 报「找不到 Python with PySide6」 | 脚本会依次试 `py -3`、`python`、`%LOCALAPPDATA%\Python\pythoncore-*`；手动跑 `python src\chapflow_gui.py` 看真实报错 |
+| exe 启动只弹「Could not create temporary directory!」 | 见 §7.1：exe 放在了带沙箱 ACL 的目录里，复制到普通目录再跑 |
 | GUI 测试在 CI 里退出码非 0 但断言全绿 | 见 §6.8：检查是否又有人删掉了收尾清理 |
 | 导出后阅读器乱码 | XML 声明编码是否被 `_fix_xml_decl()` 改写；有没有用 `replace` 解码 |
 | 保存报「目标文件正被其它程序占用」 | `_atomic_replace()` 重试 5 次仍失败；关掉占用程序（杀毒/预览） |
 | EPUBCheck 报 RSC-005 | `nav` 里 `<span>` 必须跟非空 `<ol>`；空大标题应在导出时丢弃并写 `warnings` |
+| EPUBCheck 报 RSC-001 / RSC-008 | href 与 ZIP 条目名不一致；`resolve_strict()` 判合规、导出期自动规范化并 warn |
 | EPUBCheck 报 NCX-001 | `unique-identifier` 没指向存在的 `dc:identifier`；`export_epub` 有 `_fix_unique_identifier()` |
 
 日志位置：`logs/launcher.txt`（启动器记录的 pythonw 路径）。
