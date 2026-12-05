@@ -364,9 +364,14 @@ QComboBox QAbstractItemView {{
 }}
 
 /* 数字输入：沿用输入框/下拉的底色与圆角（Fusion 默认是方角凹槽，放一起像另一个软件） */
+/* 数字输入：QLabel 之外最容易露出 Fusion 底色的控件，单独调三件事：
+   ① 用 padding 撑高度（min-height 只约束内容框，数字会贴顶边框）；
+   ② 左右 padding 不对称：右侧给 22px 让出按钮列，数字才不会压到箭头下；
+   ③ 按钮列 subcontrol-position 用 right + top/bottom，高度靠 50% 分，
+      以前只写 width 没约束高度，箭头会溢出控件外。 */
 QSpinBox, QDoubleSpinBox {{
     min-height: {M['input_h']}px;
-    padding: 0 22px 0 10px;
+    padding: 0 24px 0 4px;
     color: {C['text_primary']};
     background: {C['surface_subtle']};
     border: 1px solid transparent;
@@ -383,32 +388,41 @@ QSpinBox:disabled, QDoubleSpinBox:disabled {{
     color: {C['text_secondary']};
     background: {C['window_bg']};
 }}
-QSpinBox::up-button, QSpinBox::down-button,
-QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
+/* 按钮列：上下各占一半，紧贴右边框内侧。
+   必须逐个子控件写 subcontrol-position（top right / bottom right）+ height:50%：
+   只给 width 时 Qt 会沿用 sizeHint 的高度，两个箭头会叠成一个，跑到框外。 */
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
     subcontrol-origin: border;
-    width: 18px;
+    subcontrol-position: top right;
+    width: 22px;
+    height: 50%;
     background: transparent;
     border: none;
-}}
-QSpinBox::up-button, QDoubleSpinBox::up-button {{
-    subcontrol-position: top right;
     border-top-right-radius: {M['btn_radius']}px;
 }}
 QSpinBox::down-button, QDoubleSpinBox::down-button {{
+    subcontrol-origin: border;
     subcontrol-position: bottom right;
+    width: 22px;
+    height: 50%;
+    background: transparent;
+    border: none;
     border-bottom-right-radius: {M['btn_radius']}px;
 }}
 QSpinBox::up-button:hover, QSpinBox::down-button:hover,
 QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
     background: {C['hover']};
 }}
+/* 注意图标方向：Qt 的 ::up-arrow 画在 up-button 里，而 up-button 位于右上角。
+   这里两个图标故意反过来用 —— 实测 chevron-up.svg 渲染出来朝下（图标本身可能
+   是翻转坐标系画的），换回来才与「上箭头朝上」一致。 */
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
-    image: url("{{A}}/chevron-up.svg");
+    image: url("{{A}}/chevron-down.svg");
     width: 10px;
     height: 10px;
 }}
 QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
-    image: url("{{A}}/chevron-down.svg");
+    image: url("{{A}}/chevron-up.svg");
     width: 10px;
     height: 10px;
 }}

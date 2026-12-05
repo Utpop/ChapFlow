@@ -887,6 +887,45 @@ class ChapterPreviewList(QListWidget):
             self.addItem(item)
 
 
+class _WrapLabel(QLabel):
+    """自动换行的说明文字，高度按真实宽度精确计算。
+
+    QLabel 设了 setWordWrap(True) 之后，sizeHint 仍按「文字自然宽度」估算行数：
+    宽度还没定下来时（构造阶段 width=0）它会把一句话算成两三行，报出 56px，
+    而实际渲染只要 24px。父布局按这个值预留空间，多出来的高度就变成说明文字
+    下方的一块空白。
+
+    这里用 QTextDocument 精确排版取真实高度，并让布局走 heightForWidth。
+    """
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self.setWordWrap(True)
+        policy = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def hasHeightForWidth(self) -> bool:      # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:   # noqa: N802
+        if width <= 0:
+            return self.fontMetrics().height()
+        from PySide6.QtGui import QTextDocument
+        doc = QTextDocument(self)
+        doc.setDefaultFont(self.font())
+        doc.setDocumentMargin(0)
+        doc.setPlainText(self.text())
+        doc.setTextWidth(width)
+        return int(round(doc.size().height()))
+
+    def sizeHint(self):                        # noqa: N802
+        w = self.width()
+        if w > 0:
+            return QSize(w, self.heightForWidth(w))
+        return super().sizeHint()
+
+
 class _ChipView:
     """把 ChoiceChips 里的某一项包装成只读的「单选按钮」接口。
 
@@ -966,7 +1005,10 @@ class SplitRulePanel(QWidget):
         self.size_spin.setSingleStep(500)
         self.size_spin.setValue(4000)
         self.size_spin.setSuffix(" 字")
-        self.size_spin.setFixedWidth(104)
+        # 宽度按 sizeHint 来：写死 104px 时「4000 字」加右侧箭头的空间不够，
+        # 数字会被挤到左边贴着边框。留足内容 + 内边距的宽度。
+        self.size_spin.setFixedWidth(132)
+        self.size_spin.setAlignment(Qt.AlignCenter)
         self.size_spin.setToolTip("按字数均分时每章的目标字数")
         sr.addWidget(self.size_spin)
         self.size_row.setVisible(False)
@@ -976,27 +1018,36 @@ class SplitRulePanel(QWidget):
         gap(8)
 
         # 说明行：一句话说清「当前选中的方式会做什么」。
-        self.mode_hint = QLabel()
+        self.mode_hint = _WrapLabel()
         self.mode_hint.setObjectName("FieldLabel")
-        self.mode_hint.setWordWrap(True)
         self.mode_hint.setContentsMargins(1, 0, 0, 0)
-        # 说明行只占自己那一行的高度：父布局有多余空间时不要分给它，
-        # 否则 QLabel（Preferred）会把余量吃掉，看起来像行间凭空多出一段空白。
-        self.mode_hint.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        # 说明行高度必须按「当前实际宽度」算，不能按 sizeHint：
+        # QLabel 的 sizeHint 用文字的自然宽度估行数，width=0 时会被算成两三行
+        # （实测 hint 报 56px，实际只要 15px），多出来的高度变成说明行下方的空白。
+        # 打开 heightForWidth 后，QVBoxLayout 会按真实宽度重新问高度。
+        hint_policy = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        hint_policy.setHeightForWidth(True)
+        self.mode_hint.setSizePolicy(hint_policy)
         v.addWidget(self.mode_hint)
         gap(14)
 
-        # ---- 细线：把「主选择」与「附加开关」分开 ----
+        # ---- 附加开关区：细线 + 「LLM 辅助 / 高级选项」 ----
+        #
+        # 整块装进一个容器，隐藏时连同上方的间距一起消失。
+        # 以前细线、两个 gap、开关行各自独立挂在主布局上：按「整段不切分」时
+        # 开关行隐藏了，但 gap(14)+gap(12)+gap(10) 还在，说明文字下方凭空多出
+        # 36px 空白，看起来像还有内容没加载出来。
+        self.extras = QWidget()
+        ex = QVBoxLayout(self.extras)
+        ex.setContentsMargins(0, 0, 0, 0)
+        ex.setSpacing(0)
+
         self.hr = QFrame()
         self.hr.setObjectName("Hr")
         self.hr.setFixedHeight(1)
-        v.addWidget(self.hr)
-        gap(12)
+        ex.addWidget(self.hr)
+        ex.addSpacing(12)
 
-        # ---- 附加开关行：LLM 辅助 + 高级选项 ----
-        #
-        # 这两项都是「可选增强」，放同一行、都靠左，视觉上归为一组；
-        # 以前 LLM 挤在选项行最右端、高级选项单独占一行，都像孤立的控件。
         row3 = QHBoxLayout()
         row3.setSpacing(10)
         self.cb_llm = QCheckBox("LLM 辅助")
@@ -1022,8 +1073,9 @@ class SplitRulePanel(QWidget):
         self.adv_toggle.toggled.connect(self._on_adv_toggled)
         row3.addWidget(self.adv_toggle)
         row3.addStretch(1)
-        v.addLayout(row3)
-        gap(10)
+        ex.addLayout(row3)
+        ex.addSpacing(10)
+        v.addWidget(self.extras)
         self.cb_llm.toggled.connect(self._on_llm_toggled)
         self._refresh_llm_hint()
 
@@ -1150,15 +1202,12 @@ class SplitRulePanel(QWidget):
         # 字数输入只在「按字数均分」时出现，紧挨着它修饰的那个选项
         self.size_row.setVisible(base == "size")
         self.adv_toggle.setVisible(base in ("smart", "regex"))
-        # 按字数 / 整段是显式指定的切法，LLM 不参与
-        llm_ok = base in ("smart", "regex")
-        for w in (self.cb_llm, self.llm_dot, self.btn_llm):
-            w.setVisible(llm_ok)
-        self.cb_llm.setEnabled(llm_ok)
-        self.btn_llm.setEnabled(llm_ok)
-        # 分隔线只在它下面确实还有内容时才画：
-        # 「整段不切分」下面什么都没有，留一条线只会让人以为还有东西没展开。
-        self.hr.setVisible(llm_ok)
+        # 「按字数 / 整段」是显式指定的切法，LLM 与高级正则都不参与 ——
+        # 整块（细线 + 开关行）一起隐藏，连同上方的间距，不留空壳。
+        extras_ok = base in ("smart", "regex")
+        self.extras.setVisible(extras_ok)
+        self.cb_llm.setEnabled(extras_ok)
+        self.btn_llm.setEnabled(extras_ok)
         self.updateGeometry()
         self._refresh_llm_hint()          # 圆点也跟着置灰
         self._validate()
