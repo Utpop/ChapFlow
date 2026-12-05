@@ -418,26 +418,56 @@ py -3 src/chapflow.py tree book.epub
 py -3 src/chapflow.py validate book.epub --epubcheck     # 需要 Java 11+
 
 # 打包
-build_exe.bat                                 # → dist\ChapFlow.exe（含 --selftest 验证）
+py -3 build_exe.py                            # → dist\ChapFlow.exe（含 --selftest 验证）
+py -3 tests/verify_runtime_tmpdir.py          # 自解包目录回归闸门
 set QT_QPA_PLATFORM=offscreen && dist\ChapFlow.exe --selftest
 ```
 
-### 7.1 打包产物必须在工作区之外验证（2026-12-05 踩过的坑）
+### 7.1 单文件 exe 的自解包目录必须固定（2026-12-05 修，别改回 None）
 
 **症状**：exe 双击或命令行启动都弹一个只有 OK 的对话框 —— Could not create temporary directory!
-退出码 -1，stdout / stderr 全空。同一份 exe 复制到别的目录就一切正常，因此极易误判成杀毒软件拦截。
+退出码 -1，stdout / stderr 全空。这个弹窗来自 PyInstaller 引导器的 C 代码，发生在 Python
+解释器启动之前，所以既没有 traceback 也没有日志，用户只会看到「双击没反应」。
 
-**真正原因**：PyInstaller onefile 启动时要把自身解压到 `%TEMP%\_MEIxxxx`。
-如果 exe 所在目录带着沙箱 ACL（开发环境常见），子进程会继承受限的完整性级别，
-在 TEMP 里建目录被拒，bootloader 直接弹窗退出。用 `icacls <目录>` 能看到这类标记：
+**两个独立的原因，任一都能触发**：
 
+1. **火绒 HIPS 规则**（本次实际踩到的）：火绒的 `sysdiag.sys` 对「向 Temp 目录写 PE」
+   有独立拦截规则。PyInstaller onefile 默认把自身解包到 `%TEMP%\_MEIxxxx`，正好命中。
+   这条规则不进 Defender 事件日志、也没有可见开关，排查成本极高。
+2. **%TEMP% 随权限变**：管理员身份运行时它会指到 `C:\WINDOWS\TEMP`，那个目录允许
+   普通用户建目录、却不允许删除，引导器管理不了自己的解包目录。
+
+**修法**：给 `runtime_tmpdir` 一个与权限、杀软策略都无关的固定位置。
+
+```python
+# build_exe.py
+RUNTIME_TMPDIR = r"%LOCALAPPDATA%\ChapFlow-runtime"
 ```
-Everyone:(CI)(DENY)(DC)                              ← 拒绝删除子项
-Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)     ← 低完整性，禁止写
+
+三条约束，缺一不可：
+
+- **不在 Temp 下**：火绒拦的就是「向 Temp 写 PE」，放 Temp 下等于没修。
+- **必须是单层**：引导器用 `CreateDirectory` 而不是递归建目录。写成
+  `%LOCALAPPDATA%\ChapFlow\runtime` 时，若 `%LOCALAPPDATA%\ChapFlow` 不存在，
+  会报 `failed to create runtime-tmpdir path … CreateDirectory: The system cannot find the
+  path specified.` 然后同样弹窗。FileCat 能写两层是因为它的配置目录先建好了，
+  新装的机器上一样会挂。
+- **用 `%VAR%` 而不是绝对路径**：引导器会调 `ExpandEnvironmentStringsW` 展开，
+  同一个 exe 换机器 / 换账号也能用。
+
+**打包入口改成 `build_exe.py`**（原来的 `build_exe.bat` 直接调 PyInstaller，
+命令行没有 `--runtime-tmpdir` 会丢掉这个设置）。`.spec` 由脚本生成、入库可审阅：
+
+```bash
+py -3 build_exe.py            # 生成 .spec → 打包 → 自检
+py -3 build_exe.py --spec     # 只重新生成 ChapFlow.spec
 ```
 
-**定位方法**：用 `--console --debug bootloader` 重新打一份调试版，它会把 bootloader 的每一步
-打到控制台，最后一行就是 `[ERROR] Could not create temporary directory!`。比反复猜杀毒软件快得多：
+**回归闸门**：`python tests/verify_runtime_tmpdir.py` 守四条（非空、指向 %LOCALAPPDATA%、
+不在 Temp 下、只有一层），并检查 `.spec` 里确实是这个值而不是 `None`。
+
+**排查方法**：先用 `--console --debug bootloader` 打一份调试版，bootloader 会把每一步
+打到控制台，最后一行直接给出真实原因（是 create 失败还是路径不存在）。比反复猜杀软快得多：
 
 ```bash
 python -m PyInstaller --noconfirm --clean --onefile --console --debug bootloader \
@@ -446,15 +476,26 @@ python -m PyInstaller --noconfirm --clean --onefile --console --debug bootloader
     src/chapflow_gui.py
 ```
 
-**规则**：
+**验证规则**：
 
-1. `dist/` 里的产物只当作「构建输出」，**发布前必须复制到工作区外的普通目录**再验证。
-2. 验证三件套：`--selftest`（资源随包分发）、GUI 启动冒烟（启动后 6 秒仍在运行）、
+1. 必须在**普通目录**里验证（复制出去，不要在带特殊 ACL 的工作区里跑）。
+2. 验证三件套：`--selftest`（资源随包分发）、GUI 启动冒烟（启动后 8 秒仍在运行）、
    `VersionInfo.FileVersion` 与 `__version__` 一致。
-3. 不要用 `TEMP=<工作区内路径>` 去「绕过」这个报错——那只是把问题藏起来，
-   用户机器上不会有这个覆盖，真实产物照样会挂。
-4. 同理，测试脚本里 `tempfile.mkdtemp()` 在受限目录下会抛 `PermissionError`，
-   那是环境问题不是产品 bug；跑套件用 `_research/run_suite.py` 垫片即可。
+3. 不要用 `TEMP=<某路径>` 去「绕过」报错——修好之后本来就不该依赖 %TEMP%，
+   用覆盖去让它「能跑」等于把坑重新藏起来。
+
+**开发环境的干扰项（别误判成产品 bug）**：某些沙箱工作区目录带 `Low Mandatory Level` 标签，
+子进程继承低完整性级别后连 `%LOCALAPPDATA%` 都写不了，报 `CreateDirectory: Access is denied`。
+用 `icacls <目录>` 能看出来：
+
+```
+Everyone:(CI)(DENY)(DC)
+Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)
+```
+
+这种情况把 exe 复制到工作区外的普通目录即可，产品本身没问题。同理，测试脚本里
+`tempfile.mkdtemp()` 在受限目录下抛 `PermissionError` 也是环境问题，跑套件用
+`_research/run_suite.py` 垫片。
 
 ### 7.2 发布流程（v1.3.3 起的实际做法）
 
@@ -488,7 +529,9 @@ gh release create vX.Y.Z <工作区外的 exe> -R <owner>/<repo> \
 | 症状 | 排查方向 |
 |---|---|
 | `ChapFlow.bat` 报「找不到 Python with PySide6」 | 脚本会依次试 `py -3`、`python`、`%LOCALAPPDATA%\Python\pythoncore-*`；手动跑 `python src\chapflow_gui.py` 看真实报错 |
-| exe 启动只弹「Could not create temporary directory!」 | 见 §7.1：exe 放在了带沙箱 ACL 的目录里，复制到普通目录再跑 |
+| exe 启动只弹「Could not create temporary directory!」 | 见 §7.1：`runtime_tmpdir` 没设或设错了（默认走 `%TEMP%`，火绒会拦「向 Temp 写 PE」）。跑 `tests/verify_runtime_tmpdir.py` 确认 |
+| exe 启动弹「failed to create runtime-tmpdir path … The system cannot find the path specified」 | 解包目录写成了两层（如 `%LOCALAPPDATA%\ChapFlow\runtime`），引导器不会递归建父目录。改单层 |
+| exe 启动弹「… CreateDirectory: Access is denied」 | exe 放在带 `Low Mandatory Level` 标签的目录里（沙箱常见），复制到普通目录再跑 |
 | GUI 测试在 CI 里退出码非 0 但断言全绿 | 见 §6.8：检查是否又有人删掉了收尾清理 |
 | 导出后阅读器乱码 | XML 声明编码是否被 `_fix_xml_decl()` 改写；有没有用 `replace` 解码 |
 | 保存报「目标文件正被其它程序占用」 | `_atomic_replace()` 重试 5 次仍失败；关掉占用程序（杀毒/预览） |

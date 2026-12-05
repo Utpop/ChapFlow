@@ -1,4 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
+# 由 build_exe.py 生成（每次打包都会覆盖），不要手改。
 from PyInstaller.utils.hooks import collect_submodules
 
 hiddenimports = ['PySide6.QtSvg']
@@ -32,13 +33,15 @@ exe = EXE(
     strip=False,
     upx=True,
     upx_exclude=[],
-    runtime_tmpdir=None,
+    # 固定自解包目录，别用系统默认的 %TEMP%（原因见 build_exe.py 的
+    # RUNTIME_TMPDIR 注释：权限会改 %TEMP% 的值，火绒还会拦「向 Temp 写 PE」）
+    runtime_tmpdir='%LOCALAPPDATA%\\ChapFlow-runtime',
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['assets/chapflow.ico'],
     version='assets/version_info.txt',
+    icon=['assets/chapflow.ico'],
 )

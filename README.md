@@ -22,15 +22,18 @@ py -3 src/chapflow_gui.py [book.epub]     # Windows 也可双击 ChapFlow.bat
 打包为单个 exe（约 40 MB，无控制台窗口）：
 
 ```bash
-build_exe.bat        # 产出 dist\ChapFlow.exe，并自动执行一次校验
-
-# 也可手动调用
 py -3 -m pip install pyinstaller
-set QT_QPA_PLATFORM=offscreen && dist\ChapFlow.exe --selftest   # 验证资源随包分发
+py -3 build_exe.py                 # 生成 ChapFlow.spec → 打包 → 自检
+py -3 build_exe.py --spec          # 只重新生成 .spec
+py -3 tests/verify_runtime_tmpdir.py   # 自解包目录回归闸门
 ```
 
 `--selftest` 为打包自检开关：检查图标与 QSS 资源是否随包分发、界面能否启动，退出码 0 表示通过；
 正常启动不会进入该分支。打包后资源路径由 `ui/paths.py` 经 `sys._MEIPASS` 解析，不再依赖源码树层级。
+
+> **单文件 exe 的自解包目录已固定为 `%LOCALAPPDATA%\ChapFlow-runtime`，别改回 `None`。**
+> 默认走 `%TEMP%` 会命中火绒对「向 Temp 写 PE」的 HIPS 规则，启动时弹
+> `Could not create temporary directory!`（该弹窗在 Python 启动前，无日志）。细节见 `agent.md` §7.1。
 
 常用命令：
 
@@ -506,6 +509,12 @@ chapflow.run_epubcheck("out.epub")     # 需要 Java 11+
 - 质量：补登记 id 以文件名为基名（`extra-封面`），不再全用 `extra` 线性试错。
 - 质量：删除死机制 `dup_skipped`、13 处未使用 import。
 - 回归：`run_tests.py` 新增 `[42] 全量审查修复回归`（24 项），`test_gui.py` 新增 worker 链路回归。
+- 修复（打包）：**exe 启动即弹 `Could not create temporary directory!`**。`ChapFlow.spec` 里
+  `runtime_tmpdir=None`，PyInstaller onefile 于是把自身解包到 `%TEMP%\_MEIxxxx` —— 正好命中
+  火绒 `sysdiag.sys` 对「向 Temp 目录写 PE」的 HIPS 规则（该弹窗在 Python 启动前，无日志）。
+  现在由 `build_exe.py` 生成 `.spec` 并固定 `runtime_tmpdir='%LOCALAPPDATA%\ChapFlow-runtime'`：
+  不在 Temp 下（避开火绒规则）、只有一层（引导器不会递归建父目录）、用 `%VAR%` 写法（引导器会展开）。
+  新增回归闸门 `tests/verify_runtime_tmpdir.py`；`build_exe.bat` 由 `build_exe.py` 取代。
 
 ### 1.3.4（2026-12-05）
 
