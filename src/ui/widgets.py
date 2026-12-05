@@ -995,6 +995,10 @@ class SplitRulePanel(QWidget):
         self.chips.changed.connect(self._on_chip_changed)
         top.addWidget(self.chips, 0, Qt.AlignLeft)
 
+        # 说明紧跟选项右侧（不是推到行尾）：它讲的是「刚选的那个」，
+        # 靠太远就脱节了。留 16px 间距正好是一眼的距离。
+        top.addSpacing(4)
+
         self.size_row = QWidget()
         sr = QHBoxLayout(self.size_row)
         sr.setContentsMargins(0, 0, 0, 0)
@@ -1008,6 +1012,10 @@ class SplitRulePanel(QWidget):
         # 宽度按 sizeHint 来：写死 104px 时「4000 字」加右侧箭头的空间不够，
         # 数字会被挤到左边贴着边框。留足内容 + 内边距的宽度。
         self.size_spin.setFixedWidth(132)
+        # 高度必须钉死为「一行文字 + 轨道」的高度（36px），与分段控件一致。
+        # 浮动高度会让整行在「按字数」模式下比另外两种模式高 4px，
+        # 说明文字随之上下跳，看起来像字号变了。
+        self.size_spin.setFixedHeight(36)
         self.size_spin.setAlignment(Qt.AlignCenter)
         self.size_spin.setToolTip("按字数均分时每章的目标字数")
         sr.addWidget(self.size_spin)
@@ -1015,19 +1023,14 @@ class SplitRulePanel(QWidget):
         top.addWidget(self.size_row, 0, Qt.AlignVCenter)
         top.addStretch(1)
         v.addLayout(top)
-        gap(8)
+        gap(6)
 
-        # 说明行：一句话说清「当前选中的方式会做什么」。
+        # 说明：单独一行、一句话，跟在选项下面。
+        # 试过放右侧同一行 —— 选项行加说明超出宽度时会把分段控件挤成两行，
+        # 比多一行更糟。一句话的注解放在被注解的东西下面是最稳的。
         self.mode_hint = _WrapLabel()
         self.mode_hint.setObjectName("FieldLabel")
         self.mode_hint.setContentsMargins(1, 0, 0, 0)
-        # 说明行高度必须按「当前实际宽度」算，不能按 sizeHint：
-        # QLabel 的 sizeHint 用文字的自然宽度估行数，width=0 时会被算成两三行
-        # （实测 hint 报 56px，实际只要 15px），多出来的高度变成说明行下方的空白。
-        # 打开 heightForWidth 后，QVBoxLayout 会按真实宽度重新问高度。
-        hint_policy = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
-        hint_policy.setHeightForWidth(True)
-        self.mode_hint.setSizePolicy(hint_policy)
         v.addWidget(self.mode_hint)
         gap(14)
 
@@ -1041,12 +1044,6 @@ class SplitRulePanel(QWidget):
         ex = QVBoxLayout(self.extras)
         ex.setContentsMargins(0, 0, 0, 0)
         ex.setSpacing(0)
-
-        self.hr = QFrame()
-        self.hr.setObjectName("Hr")
-        self.hr.setFixedHeight(1)
-        ex.addWidget(self.hr)
-        ex.addSpacing(12)
 
         row3 = QHBoxLayout()
         row3.setSpacing(10)
@@ -1164,12 +1161,15 @@ class SplitRulePanel(QWidget):
         if lines:
             target.setText("|".join(lines) if len(lines) > 1 else lines[0])
 
-    #: 每种切法下面那行说明。用户不必点开 tooltip 才知道当前选的是什么。
+    #: 每种切法下面那行说明。
+    #:
+    #: 一句话，不超过 20 字 —— 三个选项的选择本身很轻，配一段三四行、
+    #: 带括号举例的长句子会把简单的选择压成「需要阅读理解」。
+    #: 细节放 tooltip，需要的人自己看。
     MODE_HINTS = {
-        "smart": "自动判断这本书的标题写法（第N章 / 卷N / Chapter N / 1. / 序章…），"
-                 "并用结构自洽性验证：序号要连续、章节字数要相近、正文不能丢。",
-        "size": "不判断标题，按字数把正文均分成若干章。适合排版工整但没有标题的文本。",
-        "none": "整篇作为一章，不切分。适合短篇或稍后自己在目录里手动拆分。",
+        "smart": "自动识别标题写法，并校验结构是否自洽",
+        "size": "不判断标题，按字数均分",
+        "none": "整篇作为一章，不切分",
     }
 
     def _mode(self) -> str:

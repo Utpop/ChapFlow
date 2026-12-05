@@ -157,8 +157,12 @@ QLabel#BannerError {{
    一条浅灰轨道包住所有选项，选中的那块浮起为白底 + 细边框 + 轻阴影。
    强调色留给页面主操作按钮，选项本身不再抢视线 —— 三个药丸各自实心强调色
    会同时出现三团深绿，盖过卡片标题本身的层级。 */
+/* 高度必须与 QSpinBox 严格一致（28 + 轨道上下各 3 + 边框 2 = 36）：
+   两者不等时，切换切分方式会让整行高低跳动，下面的说明文字跟着上下位移，
+   看起来像「字号变了」。 */
 QPushButton#SegItem {{
     min-height: 28px;
+    max-height: 28px;
     padding: 0 16px;
     color: {C['text_secondary']};
     background: transparent;
@@ -370,7 +374,6 @@ QComboBox QAbstractItemView {{
    ③ 按钮列 subcontrol-position 用 right + top/bottom，高度靠 50% 分，
       以前只写 width 没约束高度，箭头会溢出控件外。 */
 QSpinBox, QDoubleSpinBox {{
-    min-height: {M['input_h']}px;
     padding: 0 24px 0 4px;
     color: {C['text_primary']};
     background: {C['surface_subtle']};
