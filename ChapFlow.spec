@@ -34,8 +34,8 @@ exe = EXE(
     upx=True,
     upx_exclude=[],
     # 固定自解包目录，别用系统默认的 %TEMP%（原因见 build_exe.py 的
-    # RUNTIME_TMPDIR 注释：权限会改 %TEMP% 的值，火绒还会拦「向 Temp 写 PE」）
-    runtime_tmpdir='%LOCALAPPDATA%\\ChapFlow-runtime',
+    # RUNTIME_TMPDIR 注释：火绒会拦「向 Temp 写 PE」，权限也会改 %TEMP% 的值）
+    runtime_tmpdir='%LOCALAPPDATA%',
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,

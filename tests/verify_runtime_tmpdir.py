@@ -46,18 +46,19 @@ def main():
     check("LOCALAPPDATA" in up, "指向 %%LOCALAPPDATA%% 下（当前用户可读写）：%s" % tmpdir)
     check("%TEMP%" not in up and "%TMP%" not in up,
           "不依赖 %%TEMP%%（它会随权限变到 C:\\WINDOWS\\TEMP）：%s" % tmpdir)
-    check("\\TEMP\\" not in up and up.rstrip("\\").endswith("RUNTIME"),
+    check("\\TEMP" not in up.rstrip("\\") and not up.rstrip("\\").endswith("TEMP"),
           "不落在 Temp 目录下（火绒会对向 Temp 写 exe 拦截）：%s" % tmpdir)
-    check("ChapFlow" in tmpdir, "带独立子目录，不和别的程序混用：%s" % tmpdir)
     check(":" not in tmpdir,
           "用环境变量而不是绝对路径（引导器会展开，换机器/账号也能用）：%s" % tmpdir)
     # 引导器用 CreateDirectory 而不是递归建目录：父目录不存在时会报
     # "failed to create runtime-tmpdir path … The system cannot find the path
     # specified." 然后弹窗退出。所以解包目录必须**直接**挂在 LOCALAPPDATA 下，
     # 不能是 %LOCALAPPDATA%\ChapFlow\runtime 这种两层的写法。
+    # 引导器用 CreateDirectory 而不递归：父目录必须已存在。
+    # 唯一「一定存在 + 一定可写 + 不在 Temp 下」的目录就是 %LOCALAPPDATA% 本身。
     rel = tmpdir.upper().replace("%LOCALAPPDATA%", "").strip("\\")
-    check("\\" not in rel,
-          "只有一层（引导器不会递归建父目录）：%s" % tmpdir)
+    check(rel == "",
+          "就是 %%LOCALAPPDATA%% 本身（唯一保证存在且可写、又不在 Temp 下的目录）：%s" % tmpdir)
 
     print("== 2. spec 里确实是这个值 ==")
     src = open(os.path.join(ROOT, "build_exe.py"), encoding="utf-8").read().replace("\r\n", "\n")
