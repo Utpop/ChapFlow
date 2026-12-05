@@ -525,15 +525,34 @@ class FlowLayout(QLayout):
         super().setGeometry(rect)
         self._do_layout(rect, False)
 
+    def _widest_and_tallest(self):
+        """所有条目里最宽的一个 + 最高的一个（各自取最大值，不混在一起）。
+
+        以前写成 size.expandedTo(item.sizeHint())，语义是「取所有条目的宽高最大值」，
+        看起来对，但 QSize() 起点是 (-1,-1)，且 expandedTo 会同时扩宽和高 ——
+        结果只要有一个条目报出很大的高度，整个布局的 sizeHint 就被抬高，
+        父级按这个高度预留空间，实际只需要一行。单选标签那行因此虚报了 3 倍高度。
+        """
+        widest = tallest = 0
+        for item in self._items:
+            hint = item.sizeHint()
+            widest = max(widest, hint.width())
+            tallest = max(tallest, hint.height())
+        return widest, tallest
+
     def sizeHint(self):                 # noqa: N802
-        return self.minimumSize()
+        widest, tallest = self._widest_and_tallest()
+        m = self.contentsMargins()
+        return QSize(widest + m.left() + m.right(),
+                     tallest + m.top() + m.bottom())
 
     def minimumSize(self):              # noqa: N802
-        size = QSize()
-        for item in self._items:
-            size = size.expandedTo(item.sizeHint())
+        # 最小尺寸只保证「至少放下一个条目」：允许换行，
+        # 所以宽度可以比最宽的条目小，高度交给 heightForWidth 算。
+        widest, tallest = self._widest_and_tallest()
         m = self.contentsMargins()
-        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+        return QSize(min(widest, 120) + m.left() + m.right(),
+                     tallest + m.top() + m.bottom())
 
     def _do_layout(self, rect, test_only: bool) -> int:
         m = self.contentsMargins()
@@ -609,6 +628,18 @@ class ChoiceChips(QWidget):
 
     def labels(self):
         return [b.text() for b in self._buttons.values()]
+
+    def sizeHint(self):                 # noqa: N802 - Qt 接口
+        # 一行 chip 的高度；宽度取「所有 chip 排成一行」的总宽，
+        # 这样父级知道地方够就一行放完，窄了由 heightForWidth 换成两行。
+        if self._vertical:
+            return super().sizeHint()
+        widest = tallest = 0
+        for b in self._buttons.values():
+            hint = b.sizeHint()
+            widest += hint.width() + 8
+            tallest = max(tallest, hint.height())
+        return QSize(max(0, widest - 8), tallest)
 
     def _pick(self, value) -> None:
         self.setValue(value)
@@ -832,6 +863,28 @@ class ChapterPreviewList(QListWidget):
             self.addItem(item)
 
 
+class _ChipView:
+    """把 ChoiceChips 里的某一项包装成只读的「单选按钮」接口。
+
+    只实现 isChecked / setChecked 两个方法 —— 面板内部与测试都用这两个，
+    不值得为兼容再造一整套 QRadioButton。
+    """
+
+    __slots__ = ("_panel", "_value")
+
+    def __init__(self, panel, value: str):
+        self._panel = panel
+        self._value = value
+
+    def isChecked(self) -> bool:  # noqa: N802 - 对齐 Qt 命名
+        return self._panel.chips.value() == self._value
+
+    def setChecked(self, on: bool) -> None:  # noqa: N802
+        if on:
+            self._panel.chips.setValue(self._value)
+            self._panel._on_mode_changed()
+
+
 class SplitRulePanel(QWidget):
     """TXT 分章规则面板。
 
@@ -859,71 +912,96 @@ class SplitRulePanel(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(8)
+        v.setSpacing(0)      # 由 _add_gap 逐段控制，避免各处间距不一致
 
-        # ---- 三种切法 ----
-        row1 = QHBoxLayout()
-        row1.setSpacing(8)
-        self.rb_smart = QRadioButton("智能识别")
-        self.rb_smart.setChecked(True)
-        self.rb_smart.setToolTip(
-            "自动判断这本书的标题写法（第N章 / 卷N / Chapter N / 1. / 序章…），\n"
-            "并用结构自洽性验证：序号要连续、章节字数要相近、正文不能丢。\n"
-            "识别不出标题时自动回退为按字数均分。")
-        row1.addWidget(self.rb_smart)
+        def gap(px: int) -> None:
+            v.addSpacing(px)
 
-        self.rb_size = QRadioButton("按字数均分")
+        # ---- 三种切法：平铺单选标签 ----
+        #
+        # 用 ChoiceChips 而不是 QRadioButton：单选圆点的可点区域只有文字那么宽，
+        # 三个选项横排时眼睛要来回找那个小圆点。实心标签是「整块可点」，
+        # 选中态用强调色填充，一眼就能看出当前选的是哪个。
+        self.chips = ChoiceChips(
+            [("智能识别", "smart"), ("按字数均分", "size"), ("整段不切分", "none")],
+            "smart",
+            tip="智能识别：自动判断这本书的标题写法，并用结构自洽性验证")
+        self.chips.changed.connect(self._on_chip_changed)
+        v.addWidget(self.chips)
+        gap(8)
+
+        # 说明行：一行字说清「当前选中的方式会做什么」，代替原来散落的 tooltip
+        self.mode_hint = QLabel()
+        self.mode_hint.setObjectName("FieldLabel")
+        self.mode_hint.setWordWrap(True)
+        # 说明行只占自己那一行的高度：父布局有多余空间时不要分给它，
+        # 否则 QLabel（Preferred）会把余量吃掉，看起来像行间凭空多出一段空白。
+        self.mode_hint.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        v.addWidget(self.mode_hint)
+
+        # ---- 字数输入：只在「按字数均分」时才出现，不常驻占位 ----
+        self.size_row = QWidget()
+        sr = QHBoxLayout(self.size_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        sr.setSpacing(8)
+        sr.addWidget(self._muted("每章约"))
         self.size_spin = QSpinBox()
         self.size_spin.setRange(500, 20000)
         self.size_spin.setSingleStep(500)
         self.size_spin.setValue(4000)
         self.size_spin.setSuffix(" 字")
-        row1.addSpacing(14)
-        row1.addWidget(self.rb_size)
-        row1.addWidget(self._muted("每章约"))
-        row1.addWidget(self.size_spin)
+        self.size_spin.setFixedWidth(110)
+        sr.addWidget(self.size_spin)
+        sr.addStretch(1)
+        self.size_row.setVisible(False)
+        v.addWidget(self.size_row)
+        gap(14)
 
-        self.rb_none = QRadioButton("整段不切分")
-        row1.addSpacing(14)
-        row1.addWidget(self.rb_none)
-        row1.addStretch(1)
+        # ---- 细线：把「主选择」与「附加开关」分开 ----
+        self.hr = QFrame()
+        self.hr.setObjectName("Hr")
+        self.hr.setFixedHeight(1)
+        v.addWidget(self.hr)
+        gap(12)
 
-        # LLM 辅助识别（可选）：智能识别的补充，放在本行右端
+        # ---- 附加开关行：LLM 辅助 + 高级选项 ----
+        #
+        # 这两项都是「可选增强」，放同一行、都靠左，视觉上归为一组；
+        # 以前 LLM 挤在选项行最右端、高级选项单独占一行，都像孤立的控件。
+        row3 = QHBoxLayout()
+        row3.setSpacing(10)
         self.cb_llm = QCheckBox("LLM 辅助")
         self.cb_llm.setToolTip(
             "把候选标题交给大模型复核：剔除正文里的误判、补出没写「第X章」的短标题。\n"
             "仅复核标题行，正文不经过模型；未配置或调用失败时自动回退本地规则。")
+        self.llm_dot = StatusDot()
+        self.llm_dot.setToolTip("LLM 状态：绿=就绪，黄=未启用，红=配置有问题；悬停看详情")
         self.btn_llm = self._icon_btn(
             "settings", "LLM 设置：服务地址、模型、API Key、超时与重试",
             self._open_llm_settings, size=19)
-        self.llm_dot = StatusDot()
-        self.llm_dot.setToolTip("LLM 状态：绿=就绪，黄=未启用，红=配置有问题；悬停看详情")
-        row1.addSpacing(14)
-        row1.addWidget(self.cb_llm)
-        row1.addWidget(self.llm_dot)
-        row1.addWidget(self.btn_llm)
-        v.addLayout(row1)
+        row3.addWidget(self.cb_llm)
+        row3.addWidget(self.llm_dot)
+        row3.addWidget(self.btn_llm)
+
+        row3.addSpacing(16)
+        self.adv_toggle = QPushButton("高级选项")
+        self.adv_toggle.setObjectName("Ghost")
+        self.adv_toggle.setCheckable(True)
+        self.adv_toggle.setCursor(Qt.PointingHandCursor)
+        self.adv_toggle.setIcon(icons.icon("chevron-right", COLORS["text_secondary"], 14))
+        self.adv_toggle.setToolTip("自定义标题正则：智能识别不对时再手动指定")
+        self.adv_toggle.toggled.connect(self._on_adv_toggled)
+        row3.addWidget(self.adv_toggle)
+        row3.addStretch(1)
+        v.addLayout(row3)
+        gap(10)
         self.cb_llm.toggled.connect(self._on_llm_toggled)
         self._refresh_llm_hint()
 
-        # ---- 高级选项（默认折叠）：只有智能识别不管用时才需要 ----
-        self.adv_toggle = QToolButton()
-        self.adv_toggle.setText("高级选项")
-        self.adv_toggle.setCheckable(True)
-        self.adv_toggle.setChecked(False)
-        self.adv_toggle.setAutoRaise(True)
-        self.adv_toggle.setCursor(Qt.PointingHandCursor)
-        self.adv_toggle.setToolTip("自定义标题正则：智能识别不对时再手动指定")
-        self.adv_toggle.toggled.connect(self._on_adv_toggled)
-        row_adv = QHBoxLayout()
-        row_adv.setSpacing(8)
-        row_adv.addWidget(self.adv_toggle)
-        row_adv.addStretch(1)
-        v.addLayout(row_adv)
-
+        # ---- 高级选项内容（默认折叠）----
         self.adv_box = QWidget()
         row2 = QHBoxLayout(self.adv_box)
-        row2.setContentsMargins(24, 0, 0, 0)
+        row2.setContentsMargins(0, 0, 0, 0)
         row2.setSpacing(8)
         row2.addWidget(self._muted("自定义标题规则"))
         self.regex_edit = QLineEdit()
@@ -945,8 +1023,6 @@ class SplitRulePanel(QWidget):
         self.error_label.setVisible(False)
         v.addWidget(self.error_label)
 
-        for rb in (self.rb_smart, self.rb_size, self.rb_none):
-            rb.toggled.connect(self._on_mode_changed)
         self.regex_edit.textChanged.connect(self._on_text_changed)
         self.size_spin.valueChanged.connect(self._on_text_changed)
         self._save_timer = QTimer(self)
@@ -960,6 +1036,14 @@ class SplitRulePanel(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
 
     def sizeHint(self):
+        # 说明文字自动换行，高度取决于当前宽度：按实际可用宽度算。
+        # 否则 sizeHint 会用一个很窄的假定宽度，把说明行算成好几行，
+        # 父级预留的高度就远超实际所需（表现为面板下方一大片空白）。
+        w = self.width()
+        if w > 0 and self.hasHeightForWidth():
+            h = self.heightForWidth(w)
+            if h > 0:
+                return QSize(w, h)
         lay = self.layout()
         return lay.sizeHint() if lay is not None else super().sizeHint()
 
@@ -999,35 +1083,54 @@ class SplitRulePanel(QWidget):
         if lines:
             target.setText("|".join(lines) if len(lines) > 1 else lines[0])
 
+    #: 每种切法下面那行说明。用户不必点开 tooltip 才知道当前选的是什么。
+    MODE_HINTS = {
+        "smart": "自动判断这本书的标题写法（第N章 / 卷N / Chapter N / 1. / 序章…），"
+                 "并用结构自洽性验证：序号要连续、章节字数要相近、正文不能丢。",
+        "size": "不判断标题，按字数把正文均分成若干章。适合排版工整但没有标题的文本。",
+        "none": "整篇作为一章，不切分。适合短篇或稍后自己在目录里手动拆分。",
+    }
+
     def _mode(self) -> str:
         """当前切法：smart / regex / size / none。
 
         高级区里填了正则 → regex（用户显式覆盖智能识别）。
         """
-        if self.rb_size.isChecked():
-            return "size"
-        if self.rb_none.isChecked():
-            return "none"
+        base = self.chips.value() or "smart"
+        if base in ("size", "none"):
+            return base
         if self.regex_edit.text().strip():
             return "regex"
         return "smart"
 
+    def _on_chip_changed(self, _value: str) -> None:
+        self._on_mode_changed()
+
     def _on_adv_toggled(self, on: bool) -> None:
         self.adv_box.setVisible(bool(on))
-        self.adv_toggle.setText("高级选项（已展开）" if on else "高级选项")
-        # 展开时布局高度会变，通知父级重新算
+        # 箭头跟着翻转，让「能展开 / 已展开」这件事本身有视觉反馈
+        self.adv_toggle.setIcon(icons.icon(
+            "chevron-down" if on else "chevron-right", COLORS["text_secondary"], 14))
         self.updateGeometry()
         self.changed.emit()
 
     def _on_mode_changed(self, *_):
         mode = self._mode()
-        self.size_spin.setEnabled(mode == "size")
-        self.adv_toggle.setEnabled(mode in ("smart", "regex"))
-        self.regex_edit.setEnabled(mode in ("smart", "regex"))
+        base = self.chips.value() or "smart"
+        self.mode_hint.setText(self.MODE_HINTS.get(base, ""))
+        # 字数输入只在「按字数均分」时出现，不常驻占版面
+        self.size_row.setVisible(base == "size")
+        self.adv_toggle.setVisible(base in ("smart", "regex"))
         # 按字数 / 整段是显式指定的切法，LLM 不参与
-        llm_ok = mode in ("smart", "regex")
+        llm_ok = base in ("smart", "regex")
+        for w in (self.cb_llm, self.llm_dot, self.btn_llm):
+            w.setVisible(llm_ok)
         self.cb_llm.setEnabled(llm_ok)
         self.btn_llm.setEnabled(llm_ok)
+        # 分隔线只在它下面确实还有内容时才画：
+        # 「整段不切分」下面什么都没有，留一条线只会让人以为还有东西没展开。
+        self.hr.setVisible(llm_ok)
+        self.updateGeometry()
         self._refresh_llm_hint()          # 圆点也跟着置灰
         self._validate()
 
@@ -1132,7 +1235,8 @@ class SplitRulePanel(QWidget):
                 if prefix or unit:
                     pattern = r"^\s*%s\s*[0-9零〇一二三四五六七八九十百千万两]{1,8}\s*%s" % (
                         re.escape(prefix), re.escape(unit))
-            {"size": self.rb_size, "none": self.rb_none}.get(mode, self.rb_smart).setChecked(True)
+            self.chips.setValue("size" if mode == "size" else
+                                "none" if mode == "none" else "smart")
             self.regex_edit.setText(pattern)
             self.regex_edit.setCursorPosition(0)   # 长正则从开头显示，别让人只看到尾巴
             try:
@@ -1179,6 +1283,20 @@ class SplitRulePanel(QWidget):
         edit.editingFinished.connect(remember)
 
     # -- 对外 ------------------------------------------------------------
+    # 兼容层：老代码/测试里用 rb_smart.isChecked() 判断当前切法。
+    # 现在选择由 ChoiceChips 承担，这里提供只读视图，避免调用点散落改。
+    @property
+    def rb_smart(self):
+        return _ChipView(self, "smart")
+
+    @property
+    def rb_size(self):
+        return _ChipView(self, "size")
+
+    @property
+    def rb_none(self):
+        return _ChipView(self, "none")
+
     def rules(self):
         return self._txtconv.SplitRules(
             mode=self._mode(),

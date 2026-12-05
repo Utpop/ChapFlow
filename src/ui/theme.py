@@ -257,6 +257,8 @@ QPushButton#Ghost {{
     color: {C['text_secondary']};
 }}
 QPushButton#Ghost:hover {{ background: {C['surface_subtle']}; color: {C['text_primary']}; }}
+/* 极细分隔线：用在卡片内部把「主要选择」与「附加开关」分开，不抢视线 */
+QFrame#Hr {{ background: {C['border']}; border: none; }}
 QFrame#Segmented {{
     background: {C['surface_subtle']};
     border: 1px solid {C['border']};

@@ -33,6 +33,26 @@ import docxconv as DX
 import txtconv as TX
 
 
+
+def _section(title: str, tips: str = "") -> QLabel:
+    """卡片内部的小节标题：比 CardTitle 小一号、灰色，用来分段而不抢视线。"""
+    lb = QLabel(title)
+    lb.setObjectName("FieldLabel")
+    if tips:
+        lb.setToolTip(tips)
+    return lb
+
+
+def _para_chips(options: dict, value: str, tips: dict) -> "ChoiceChips":
+    """段落模式用平铺标签，与分章方式的交互保持一致（整块可点、选中态实心）。
+
+    options 是 {key: 显示文字}（对话框里的 PARAS），tips 是 {key: 说明}。
+    """
+    from .widgets import ChoiceChips as _CC
+    pairs = [(text, key) for key, text in options.items()]
+    detail = "\n".join("%s：%s" % (options[k], tips.get(k, "")) for k in options)
+    return _CC(pairs, value, tip="段落如何划分\n\n" + detail)
+
 def _basis_row(label, style_rb, text_rb, label_cls) -> QHBoxLayout:
     """DOCX 的「章节依据」单选行：按标题样式 / 按正文文本规则"""
     row = QHBoxLayout()
@@ -559,48 +579,37 @@ class ImportDialog(_PreviewZoomMixin, QDialog):
         self._card_file = file_card
 
         # 选项
+        #
+        # 卡片内分三段，段与段之间用一条极细的分隔线断开：
+        #   ① 切分方式（SplitRulePanel：智能识别 / 按字数 / 整段 + 高级选项）
+        #   ② 段落与编码（段落模式、丢弃页码行、继承样式、编码）
+        #   ③ DOCX 专属（章节依据、标题层级）—— 只在 DOCX 时出现
+        # 以前这些混在一张卡片里、每行间距都不同，看不出哪几项是一组的。
         opt = Card("切分与段落")
-        opt.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        self.rule_panel = SplitRulePanel()
-        self.rule_panel.changed.connect(self._load_preview)
-        opt.body().addWidget(self.rule_panel)
+        opt.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
 
-        self.para_block = QWidget()
-        pl = QVBoxLayout(self.para_block)
-        pl.setContentsMargins(0, 4, 0, 0)
-        pl.setSpacing(6)
-        pl.addWidget(self._label("段落模式"))
-        prow = QHBoxLayout()
-        prow.setSpacing(10)
-        self.para_btns = {}
-        for key, text in self.PARAS.items():
-            rb = QRadioButton(text)
-            rb.setChecked(key == "line")
-            rb.setToolTip(PARA_TIPS.get(key, ""))
-            self.para_btns[key] = rb
-            prow.addWidget(rb)
-        prow.addStretch(1)
-        pl.addLayout(prow)
-        opt.body().addWidget(self.para_block)
-
-        # DOCX：先选“章节依据”，再用下面同一套切分规则 / 标题层级
+        # DOCX：先选「章节依据」，再用下面同一套切分规则 / 标题层级
         self.rb_style = QRadioButton("按 Word 标题样式")
         self.rb_style.setToolTip("按文档里「标题 1 / 标题 2」的层级切章（默认）")
         self.rb_text = QRadioButton("按正文文本规则")
-        self.rb_text.setToolTip("与 TXT 一致：使用下方的前缀、单位、正则或字数规则从正文中识别章节标题")
+        self.rb_text.setToolTip("与 TXT 一致：用下面的智能识别从正文中找出章节标题")
         self.rb_style.setChecked(True)
         for _rb in (self.rb_style, self.rb_text):
             _rb.toggled.connect(self._on_basis_changed)
         self.docx_basis = QWidget()
-        _bl = _basis_row("章节依据", self.rb_style, self.rb_text, self._label)
-        self.docx_basis.setLayout(_bl)
-        opt.body().insertWidget(1, self.docx_basis)   # 0 是卡片标题行，插在它下面
+        self.docx_basis.setLayout(
+            _basis_row("章节依据", self.rb_style, self.rb_text, self._label))
+        opt.body().addWidget(self.docx_basis)
         self.docx_basis.setVisible(False)
+
+        self.rule_panel = SplitRulePanel()
+        self.rule_panel.changed.connect(self._load_preview)
+        opt.body().addWidget(self.rule_panel)
 
         self.docx_row = QWidget()
         dl = QHBoxLayout(self.docx_row)
-        dl.setContentsMargins(0, 4, 0, 0)
-        dl.setSpacing(8)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(10)
         dl.addWidget(self._label("每章从哪级标题开始"))
         self.level_combo = QComboBox()
         for _lv, _text in TITLE_LEVELS:
@@ -615,22 +624,43 @@ class ImportDialog(_PreviewZoomMixin, QDialog):
         self.docx_row.setVisible(False)      # 选到 DOCX 才显示
         self._card_opt = opt
 
+        # ---- 分隔线 ----
+        _hr = QFrame()
+        _hr.setObjectName("Hr")
+        _hr.setFixedHeight(1)
+        opt.body().addWidget(_hr)
+
+        # ---- ② 段落与编码 ----
+        self.para_block = QWidget()
+        pl = QVBoxLayout(self.para_block)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(8)
+        pl.addWidget(_section("段落模式", "正文按什么规则划分段落"))
+        self.para_chips = _para_chips(self.PARAS, "line", PARA_TIPS)
+        self.para_chips.changed.connect(lambda *_: self._load_preview())
+        pl.addWidget(self.para_chips)
+        opt.body().addWidget(self.para_block)
+
         checks = QHBoxLayout()
         checks.setSpacing(18)
         self.cb_pagenum = QCheckBox("丢弃纯页码行")
+        self.cb_pagenum.setToolTip("去掉正文里夹着的纯数字页码行")
         self.cb_css = QCheckBox("继承书内样式表")
         self.cb_css.setChecked(True)
-        self.cb_encoding = QCheckBox("强制指定编码")
-        self.enc_combo = QComboBox()
-        self.enc_combo.addItems(["UTF-8", "GB18030", "GBK", "BIG5", "UTF-16"])
-        self.enc_combo.setEnabled(False)
-        self.cb_encoding.toggled.connect(self.enc_combo.setEnabled)
+        self.cb_css.setToolTip("沿用原书已有的 CSS，让追加的章节排版一致")
         self.cb_skip_odd = QCheckBox("跳过疑似混入正文的标题")
         self.cb_skip_odd.setChecked(False)
         self.cb_skip_odd.setToolTip(
             "勾选后：标题过长（超过 40 字）或带句末标点的章节会被自动跳过，\n"
             "不写入本次追加；仅影响本次结果，原文件不动。")
         self.cb_skip_odd.toggled.connect(lambda *_: self._sync_auto_skip())
+        self.cb_encoding = QCheckBox("强制指定编码")
+        self.cb_encoding.setToolTip("自动识别错乱时才需要手动指定")
+        self.enc_combo = QComboBox()
+        self.enc_combo.addItems(["UTF-8", "GB18030", "GBK", "BIG5", "UTF-16"])
+        self.enc_combo.setEnabled(False)
+        self.enc_combo.setToolTip("强制使用的文本编码")
+        self.cb_encoding.toggled.connect(self.enc_combo.setEnabled)
         checks.addWidget(self.cb_pagenum)
         checks.addWidget(self.cb_css)
         checks.addWidget(self.cb_skip_odd)
@@ -642,10 +672,10 @@ class ImportDialog(_PreviewZoomMixin, QDialog):
 
         # 插入位置：位于切分与段落之下、章节预览之上；标签与三个选项同一行横向排列
         pos_card = Card("插入位置")
-        pos_card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        pos_card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
         pos_row = QHBoxLayout()
         pos_row.setSpacing(10)
-        pos_row.addWidget(self._label("插入位置"))
+        # 标签不再重复写一遍「插入位置」——卡片标题已经说明了这一组是什么
         self.pos_chips = ChoiceChips(
             [("加到目录末尾", "end"),
              ("新建大标题「追加章节」", "group"),
@@ -728,7 +758,7 @@ class ImportDialog(_PreviewZoomMixin, QDialog):
         self._load_preview()
 
     def _opts(self) -> dict:
-        para = next((k for k, b in self.para_btns.items() if b.isChecked()), "line")
+        para = self.para_chips.value() or "line"
         enc = None
         if self.cb_encoding.isChecked():
             enc = self.enc_combo.currentText().lower().replace("-", "")
@@ -1897,27 +1927,37 @@ class NewBookDialog(_PreviewZoomMixin, QDialog):
         opt.body().insertWidget(1, self.docx_basis)   # 0 是卡片标题行，插在它下面
         self.docx_basis.setVisible(False)
 
+        # ---- 分隔线：切分方式 → 段落与编码 ----
+        _hr = QFrame()
+        _hr.setObjectName("Hr")
+        _hr.setFixedHeight(1)
+        opt.body().addWidget(_hr)
+
+        # 段落模式用平铺标签，与上面的切分方式交互一致
         self.para_row = QWidget()
-        pr = QHBoxLayout(self.para_row)
+        pr = QVBoxLayout(self.para_row)
         pr.setContentsMargins(0, 0, 0, 0)
-        pr.setSpacing(14)
-        pr.addWidget(self._label("段落"))
-        self.para_btns = {}
-        for key, text in self.PARAS.items():
-            rb = QRadioButton(text)
-            rb.setChecked(key == "line")
-            rb.setToolTip(PARA_TIPS.get(key, ""))
-            self.para_btns[key] = rb
-            pr.addWidget(rb)
-        pr.addStretch(1)
+        pr.setSpacing(8)
+        pr.addWidget(_section("段落模式", "正文按什么规则划分段落"))
+        self.para_chips = _para_chips(self.PARAS, "line", PARA_TIPS)
+        self.para_chips.changed.connect(lambda *_: self._load_preview())
+        pr.addWidget(self.para_chips)
+        opt.body().addWidget(self.para_row)
+
+        misc = QHBoxLayout()
+        misc.setSpacing(18)
         self.cb_pagenum = QCheckBox("丢弃纯页码行")
-        pr.addWidget(self.cb_pagenum)
+        self.cb_pagenum.setToolTip("去掉正文里夹着的纯数字页码行")
+        misc.addWidget(self.cb_pagenum)
+        misc.addWidget(self._label("编码"))
         self.enc_combo = QComboBox()
-        self.enc_combo.addItem("自动识别编码", "")
+        self.enc_combo.addItem("自动识别", "")
         for e in ("UTF-8", "GB18030", "GBK", "BIG5", "UTF-16"):
             self.enc_combo.addItem(e, e.lower().replace("-", ""))
-        pr.addWidget(self.enc_combo)
-        opt.body().addWidget(self.para_row)
+        self.enc_combo.setToolTip("自动识别错乱时才需要手动指定")
+        misc.addWidget(self.enc_combo)
+        misc.addStretch(1)
+        opt.body().addLayout(misc)
 
         # 独立一行：切分依据是「标题样式」时也可能出现超长标题（段落被设成标题样式）
         odd_row = QHBoxLayout()
@@ -1998,7 +2038,7 @@ class NewBookDialog(_PreviewZoomMixin, QDialog):
 
     # -- 数据 ------------------------------------------------------------
     def _opts(self) -> dict:
-        para = next((k for k, b in self.para_btns.items() if b.isChecked()), "line")
+        para = self.para_chips.value() or "line"
         return {"rules": self.rule_panel.rules(), "para": para,
                 "level": self.level_combo.currentData(),
                 "encoding": self.enc_combo.currentData() or None,
