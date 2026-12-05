@@ -148,10 +148,10 @@ class SplitRules:
     __slots__ = ("mode", "indent", "prefix", "numerals", "unit", "extra",
                  "pattern", "size", "builtin")
 
-    def __init__(self, mode: str = "simple", indent: bool = False, prefix: str = "第",
+    def __init__(self, mode: str = "smart", indent: bool = False, prefix: str = "第",
                  numerals: str = "any", unit: str = "章", extra: str = "",
                  pattern: str = "", size: int = 4000, builtin: bool = True):
-        self.mode = mode            # simple | regex | size | none
+        self.mode = mode            # smart（默认）| simple | regex | size | none
         self.indent = indent        # 要求行首有空白
         self.prefix = prefix        # 编号前文字，如「第」
         self.numerals = numerals    # cn | digit | any
@@ -274,6 +274,357 @@ def match_heading(line: str) -> Optional[Tuple[int, str]]:
     return None
 
 
+
+
+# ---------------------------------------------------------------------------
+# 智能分章：规则融合 + 结构评分
+# ---------------------------------------------------------------------------
+# 设计目标：不再要求用户描述「你的标题长什么样」，而是让程序把所有可能的
+# 标题族各切一遍，用**结构自洽性**挑出最像一本书的那一套。用户只有一个
+# 开关：「智能识别」。
+#
+# 为什么结构评分可靠：真正的章节标题必然让切出来的书满足
+#   · 序号连续（第1、2、3…章）——最强信号，正文里偶现的「第2章」会被打断
+#   · 章节字数相近——作者不会让一章 200 字、下一章 5 万字
+#   · 章节数量合理——网文通常 1500~8000 字/章
+#   · 标题写法统一——同一本书不会一半「第X章」一半「Chapter X」
+#   · 正文覆盖完整——切完不能把大段文字丢掉
+# 五条加权求和，得分最高的族就是这本书的真实写法。
+
+_SMART_NUM = r"零〇一二三四五六七八九十百千万两\d０-９"
+_SMART_NUM_RUN = re.compile(r"[\d０-９]+|[零一二三四五六七八九十百千万〇两]+")
+
+_CN_DIGIT = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+             "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNIT = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+_FULLWIDTH_DIGITS = {ord("０") + i: ord("0") + i for i in range(10)}
+
+#: 行内出现句读 = 散文句而非标题。用于弱信号（N. / (N) / Chapter N）的否决。
+_INNER_PROSE = re.compile(r"[，。！？；…“”「」『』]")
+
+_SPECIAL_HEAD_RE = re.compile(r"^\s*(?:%s)" % "|".join((
+    "序章", "序曲", "楔子", "引子", "前言", "序言", "自序", "后记", "後記",
+    "尾声", "尾聲", "终章", "終章", "番外", "外传", "外傳", "特典",
+    "特别篇", "特別篇", "附录", "附錄", "完本感言")))
+
+#: 「无编号」的特殊章节名
+SMART_SPECIALS = ("序章", "序曲", "楔子", "引子", "前言", "序言", "自序", "后记",
+                  "後記", "尾声", "尾聲", "终章", "終章", "番外", "外传", "外傳",
+                  "特典", "特别篇", "特別篇", "附录", "附錄", "完本感言")
+_SPECIAL_ALT = "|".join(SMART_SPECIALS)
+
+#: 候选标题族：(名字, 行首正则)。每条规则各切一遍，由结构评分裁决胜负。
+_SMART_FAMILIES: List[Tuple[str, "re.Pattern[str]"]] = [
+    ("第N章", re.compile(r"^\s*(?:第\s*[%s]{1,8}\s*[章回节節話话折幕篇集部卷讲課课]|%s)"
+                        % (_SMART_NUM, _SPECIAL_ALT))),
+    ("卷N篇N", re.compile(r"^\s*(?:[卷部篇集]\s*[%s]{1,6}|第\s*[%s]{1,8}\s*[卷部篇集])"
+                         % (_SMART_NUM, _SMART_NUM))),
+    ("N.", re.compile(r"^\s*[0-9]{1,4}\s*[.、．]\s*\S")),
+    ("(N)", re.compile(r"^\s*[（(]\s*[%s]{1,6}\s*[)）]\s*\S" % _SMART_NUM)),
+    ("Chapter N", re.compile(r"(?i)^\s*(?:chapter|chap\.?|ch\.|part|section)\s*[0-9]{1,4}\b")),
+    ("第N話", re.compile(r"^\s*第\s*[%s]{1,8}\s*[話话]" % _SMART_NUM)),
+    # 卷 + 章双层结构：两级的序号各自从 1 开始，必须一起切，否则只剩卷。
+    ("卷N+章N", re.compile(r"^\s*(?:第\s*[%s]{1,8}\s*[卷部篇集]"
+                           r"|第\s*[%s]{1,8}\s*[章回节節話话折幕篇集部卷讲課课]"
+                           r"|[%s]\s*[卷部篇集])"
+                           % (_SMART_NUM, _SMART_NUM, _SMART_NUM))),
+]
+
+#: 五维权重（和为 1）
+SMART_WEIGHTS = {
+    "seq": 0.35,       # 序号连续性——最强信号
+    "size": 0.20,      # 章节字数是否均匀
+    "count": 0.15,     # 章节数是否合理
+    "marker": 0.15,    # 标题写法是否统一
+    "cover": 0.15,     # 正文覆盖率
+}
+
+#: 标题行最大长度：超过这个长度不可能是一行标题
+SMART_MAX_TITLE = 60
+
+
+def smart_cn_to_int(s: str) -> Optional[int]:
+    """把「12」「１２」「十二」「一百零八」解析成整数；失败返回 None。"""
+    s = (s or "").strip().translate(_FULLWIDTH_DIGITS)
+    if not s:
+        return None
+    if s.isdigit():
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    total = section = current = 0
+    for ch in s:
+        if ch in _CN_DIGIT:
+            current = _CN_DIGIT[ch]
+        elif ch in _CN_UNIT:
+            unit = _CN_UNIT[ch]
+            if unit == 10000:
+                section = (section + current) * unit
+                total += section
+                section = 0
+            else:
+                if current == 0:
+                    current = 1
+                section += current * unit
+            current = 0
+        else:
+            return None
+    return total + section + current
+
+
+def smart_ordinal(title: str) -> Optional[int]:
+    """从标题里取第一个序号（用于连续性评分）。取不到返回 None。"""
+    if not title:
+        return None
+    m = _SMART_NUM_RUN.search(title)
+    return smart_cn_to_int(m.group(0)) if m else None
+
+
+def smart_is_title(line: str) -> bool:
+    """这一行**形态上**像不像章节标题。
+
+    与旧实现的区别（也是「第01章 …卓艾！」被漏掉的原因）：
+    旧逻辑先按「行尾是句读就否决」一刀切，导致带感叹号/问号的标题全被当成正文。
+    现在的判据是：
+
+    · **强信号**（行首是「第N章」「序章」「楔子」等结构性前缀）→ 直接通过，
+      行尾带 ！？。 都不影响。网文/轻小说标题带标点极其常见。
+    · **弱信号**（行首是「1.」「(一)」「Chapter N」）→ 要求行内不带句读标点，
+      避免把「比赛进入所谓的“第四节”时，……」这种正文句当成标题。
+    """
+    if not line or len(line) > SMART_MAX_TITLE:
+        return False
+    if re.match(r"^\s*(?:第\s*[%s]{1,8}\s*[章回节節話话折幕篇集部卷讲課课]|%s)"
+                % (_SMART_NUM, _SPECIAL_ALT), line):
+        return True
+    if re.match(r"^\s*(?:[0-9]{1,4}\s*[.、．]|[（(]\s*[%s]{1,6}\s*[)）]"
+                r"|(?i:chapter|chap\.?|ch\.|part|section)\s*[0-9])" % _SMART_NUM, line):
+        return not _INNER_PROSE.search(line)
+    return False
+
+
+def _smart_skeleton(title: str) -> Tuple[str, str]:
+    """标题的「骨架」：去掉序号后剩下的前后缀。比如
+
+        第三回 结束        -> ("", "回")
+        卷一 风起          -> ("", "卷")
+        第 5 章 大战       -> ("第", "章")
+        1. 初见            -> ("", ".")
+    """
+    m = re.match(r"^(\s*.{0,12}?)([%s]+)(.{0,4}?)(?:\s|$)" % _SMART_NUM, title or "")
+    if not m:
+        return ("", "")
+    return (m.group(1).strip(), m.group(3).strip(" \t·.、．,，:：-—"))
+
+
+def _smart_ordinal_lis(marks: List[Tuple[int, str, Optional[int]]]):
+    """按序号单调性剔除正文里的假标题。
+
+    **按骨架分组**做，不是全局做 —— 这一点很关键：一本书可能同时用
+    「第一卷 / 第一章」两级编号（卷重新从 1 开始），全局去重会把
+    「第一章」当成「第一卷」的重复序号误删。按骨架分组后：
+
+        卷: [1, 2]          ← 各自连续
+        章: [1, 2, 3, 4]    ← 各自连续
+        特殊: 序章/楔子      ← 无序号，全保留
+
+    组内两遍处理：
+      1. 同一序号只保留**首次**出现（「第1章 这里不是标题」这种正文引用被去掉）；
+      2. 求最长**严格递增**子序列——正文里跳出来一个序号倒挂的行必然被剔除。
+    """
+    import bisect
+    groups: Dict[Tuple[str, str], List[Tuple[int, Tuple[int, str, Optional[int]]]]] = {}
+    specials: List[Tuple[int, str, Optional[int]]] = []
+    for k, m in enumerate(marks):
+        if m[2] is None:
+            specials.append(m)
+            continue
+        groups.setdefault(_smart_skeleton(m[1]), []).append((k, m))
+
+    keep_indexes = set()
+    for _key, members in groups.items():
+        numbered, seen = [], set()
+        for k, m in members:
+            if m[2] in seen:
+                continue
+            seen.add(m[2])
+            numbered.append((k, m))
+        if len(numbered) < 2:
+            keep_indexes.update(k for k, _ in numbered)
+            continue
+        tails: List[int] = []
+        tail_index: List[int] = []
+        prev: List[Optional[int]] = [None] * len(numbered)
+        for j, (_k, m) in enumerate(numbered):
+            p = bisect.bisect_left(tails, m[2])
+            if p == len(tails):
+                tails.append(m[2])
+                tail_index.append(j)
+            else:
+                tails[p] = m[2]
+                tail_index[p] = j
+            prev[j] = tail_index[p - 1] if p > 0 else None
+        j: Optional[int] = tail_index[-1]
+        while j is not None:
+            keep_indexes.add(numbered[j][0])
+            j = prev[j]
+
+    out: List[Tuple[int, str, Optional[int]]] = []
+    for k, m in enumerate(marks):
+        if m[2] is None or k in keep_indexes:
+            out.append(m)
+    return out
+
+
+def _smart_split_by(lines: List[str],
+                    rx: "re.Pattern[str]") -> Tuple[List[Tuple[int, str]], int]:
+    """用一条标题族正则切一遍，返回 [(行号, 标题)]（已过形态判别 + 序号过滤）。"""
+    raw = []
+    own = 0
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if not s or not smart_is_title(s):
+            continue
+        is_special = bool(_SPECIAL_HEAD_RE.match(s))
+        # 「序章 / 楔子 / 番外 …」不属于任何编号族，但对**任何**一本有章节的书
+        # 它们都是一个独立章节，所以无论用哪条族规则都要带上它们。
+        if rx.match(s) and not is_special:
+            own += 1
+            raw.append((i, s, smart_ordinal(s)))
+        elif is_special:
+            raw.append((i, s, smart_ordinal(s)))
+    marks = _smart_ordinal_lis(raw)
+    return [(i, ti) for i, ti, _n in marks], own
+
+
+def smart_score(marks: List[Tuple[int, str]], lines: List[str],
+                total_chars: int) -> Tuple[float, Dict[str, float]]:
+    """五维结构评分：切出来的结果「像不像一本书」。"""
+    n = len(marks)
+    if n == 0:
+        return 0.0, {k: 0.0 for k in SMART_WEIGHTS}
+
+    sizes: List[int] = []
+    for k, (line_no, title) in enumerate(marks):
+        end = marks[k + 1][0] if k + 1 < len(marks) else len(lines)
+        sizes.append(sum(len(lines[j].strip()) for j in range(line_no + 1, end)))
+    if sizes:
+        sizes[0] += sum(len(lines[j].strip()) for j in range(0, marks[0][0]))
+
+    # 1. 序号连续性
+    seqs = [s for s in (smart_ordinal(t) for _i, t in marks) if s is not None]
+    if len(seqs) < 2:
+        seq_cont = 0.3            # 没有序号信号：中低分，但不判死（可能是无编号排版）
+    else:
+        lo, hi = min(seqs), max(seqs)
+        span = hi - lo + 1
+        uniq = len(set(seqs))
+        coverage_ratio = (uniq / span) if span > 0 else 0.0
+        have_ratio = len(seqs) / n
+        seq_cont = coverage_ratio * (0.5 + 0.5 * have_ratio)
+
+    # 2. 章节字数均匀度（1 - 变异系数）
+    total = max(1, total_chars)
+    mean = sum(sizes) / n
+    if mean <= 0:
+        size_uni = 0.0
+    else:
+        var = sum((x - mean) ** 2 for x in sizes) / n
+        cv = (var ** 0.5) / mean
+        size_uni = max(0.0, 1.0 - min(cv, 1.0))
+
+    # 3. 章节数合理性（网文通常 1500~8000 字/章）。
+    #
+    # 注意：按**最细粒度**的标题数来判，而不是标题总数。像
+    # 「第一卷 / 第一章…第四章 / 第二卷」这种双层结构，标题总数是 6，
+    # 但真正的「章」只有 4 个 —— 用总数会误判成「章节太少」。
+    skel_counts: Dict[Tuple[str, str], int] = {}
+    for _i, t in marks:
+        skel_counts[_smart_skeleton(t)] = skel_counts.get(_smart_skeleton(t), 0) + 1
+    finest = max(skel_counts.values()) if skel_counts else n
+    if total < 12000:
+        # 短文本（短篇 / 测试样本）：章节数本来就少，这条判据没有区分力，
+        # 给中性分，别让「切得少」反而占便宜。
+        count_sanity = 0.5
+    else:
+        lo_n, hi_n = total / 8000.0, total / 1500.0
+        if lo_n <= finest <= hi_n:
+            count_sanity = 1.0
+        elif finest < lo_n:
+            count_sanity = max(0.0, finest / lo_n) if lo_n > 0 else 0.0
+        else:
+            count_sanity = max(0.0, hi_n / finest) if finest > 0 else 0.0
+
+    # 4. 标题写法一致性：最常用骨架的占比 + 用了几种骨架的惩罚。
+    #    双层结构（卷+章）会有 2~3 种骨架，略降一点，但不判死。
+    skels = skel_counts if skel_counts else {}
+    marker_cons = (max(skels.values()) / n) if skels else 0.0
+    if len(skels) > 1:
+        marker_cons *= (1.0 - min(0.25, 0.08 * (len(skels) - 1)))
+
+    # 5. 正文覆盖率：切完不能把大段文字丢掉
+    assigned = sum(sizes) + sum(len(t) for _i, t in marks)
+    coverage = min(1.0, assigned / total)
+
+    breakdown = {
+        "seq": round(seq_cont, 4),
+        "size": round(size_uni, 4),
+        "count": round(count_sanity, 4),
+        "marker": round(marker_cons, 4),
+        "cover": round(coverage, 4),
+    }
+    score = sum(SMART_WEIGHTS[k] * breakdown[k] for k in SMART_WEIGHTS)
+    return round(score, 4), breakdown
+
+
+def detect_headings(text: str) -> Tuple[List[Tuple[int, str]], Dict[str, object]]:
+    """智能识别章节标题：所有标题族各切一遍，结构评分最高的获胜。
+
+    返回 (marks, stats)：
+      marks = [(行号, 标题)]，已按行号升序、已剔除正文里的假标题
+      stats = {"family": 命中的族名, "score": 得分, "chapters": 章数,
+               "breakdown": 五维明细, "candidates": [(族名, 得分, 章数), ...]}
+    """
+    lines = text.split("\n")
+    total_chars = len(text)
+
+    # 「卷 / 部 / 篇 / 集」是**分组**，不是章节。只要文本里还存在章节级标题
+    # （第N章 / 第N話 / Chapter N / N. …），纯卷族就不是正确答案 ——
+    # 否则会切出「第一卷 / 第二卷」两章，把整本书压成两个大块。
+    chapter_level = any(
+        own >= 1
+        for name, rx in _SMART_FAMILIES
+        if name != "卷N篇N"
+        for _m, own in [_smart_split_by(lines, rx)]
+    )
+
+    candidates: List[Tuple[float, str, List[Tuple[int, str]], Dict[str, float]]] = []
+    for name, rx in _SMART_FAMILIES:
+        if name == "卷N篇N" and chapter_level:
+            continue
+        marks, own = _smart_split_by(lines, rx)
+        # 只靠「序章/楔子」凑出来的族不算数：那本书真正的标题不是它
+        if not marks or own < 1:
+            continue
+        score, breakdown = smart_score(marks, lines, total_chars)
+        candidates.append((score, name, marks, breakdown))
+
+    if not candidates:
+        return [], {"family": "", "score": 0.0, "chapters": 0,
+                    "breakdown": {}, "candidates": []}
+
+    candidates.sort(key=lambda x: -x[0])
+    best_score, best_name, best_marks, best_breakdown = candidates[0]
+    return best_marks, {
+        "family": best_name,
+        "score": best_score,
+        "chapters": len(best_marks),
+        "breakdown": best_breakdown,
+        "candidates": [(nm, sc, len(mk)) for sc, nm, mk, _b in candidates],
+    }
+
+
 # ---------------------------------------------------------------------------
 # 切分
 # ---------------------------------------------------------------------------
@@ -328,8 +679,13 @@ def split_chapters(text: str, fallback_title: str, mode: str = "auto",
          只在 mode 为 auto / heading 时生效（size / none 是显式指定的切法，不干预）。
     """
     matcher = None
+    smart_info: Optional[Dict[str, object]] = None
     if rules is not None:
-        if rules.mode in ("simple", "regex"):
+        if rules.mode == "smart":
+            # 智能识别：由 detect_headings 统一裁决，不再需要 matcher
+            mode = "heading"
+            smart_marks, smart_info = detect_headings(text)
+        elif rules.mode in ("simple", "regex"):
             matcher = build_matcher(rules)
             mode = "heading"
         elif rules.mode == "size":
@@ -339,13 +695,16 @@ def split_chapters(text: str, fallback_title: str, mode: str = "auto",
 
     lines = text.split("\n")
     marks: List[Tuple[int, int, str]] = []  # (line_index, level, title)
-    for i, raw in enumerate(lines):
-        s = raw.strip()
-        if not s:
-            continue
-        hit = matcher(raw, s) if matcher else match_heading(s)
-        if hit:
-            marks.append((i, hit[0], hit[1]))
+    if smart_info is not None:
+        marks = [(i, 2, title) for i, title in smart_marks]
+    else:
+        for i, raw in enumerate(lines):
+            s = raw.strip()
+            if not s:
+                continue
+            hit = matcher(raw, s) if matcher else match_heading(s)
+            if hit:
+                marks.append((i, hit[0], hit[1]))
 
     # LLM 复核：只增删标题行，正文与段落归并仍走下面的原逻辑
     llm_info: Optional[Dict[str, object]] = None
@@ -355,6 +714,8 @@ def split_chapters(text: str, fallback_title: str, mode: str = "auto",
     stats: Dict[str, object] = {"lines": len(lines), "headings": len(marks), "encodings": {}}
     if llm_info:
         stats["llm"] = llm_info
+    if smart_info:
+        stats["smart"] = smart_info
 
     if mode == "none":
         body = _paragraphs(lines, 0, len(lines), para_mode, drop_page_numbers)
@@ -374,10 +735,19 @@ def split_chapters(text: str, fallback_title: str, mode: str = "auto",
 
     chapters: List[Chapter] = []
 
-    # 第一个标题之前的正文
+    # 第一个标题之前的正文。
+    #
+    # 只在「确实像一篇前言」时才单独成章：第一个标题的序号必须 > 1
+    # （说明前面那段是卷首语/简介），或者这段内容很短（< 3000 字）。
+    # 否则一律并入第一章 —— 以前无条件补一个「前言」，
+    # 一旦首章标题没被识别出来（例如标题以「！」结尾被误判成正文），
+    # 整章正文就会挂到一个凭空出现的「前言」下面，用户完全看不出发生了什么。
     if marks and marks[0][0] > 0:
         body = _paragraphs(lines, 0, marks[0][0], para_mode, drop_page_numbers)
-        if sum(len(p) for p in body) >= 20:
+        chars = sum(len(p) for p in body)
+        first_seq = smart_ordinal(marks[0][2])
+        is_preface = chars >= 20 and ((first_seq is None or first_seq > 1) or chars < 3000)
+        if is_preface:
             chapters.append(Chapter("前言", 2, body))
 
     for idx, (line_no, level, title) in enumerate(marks):

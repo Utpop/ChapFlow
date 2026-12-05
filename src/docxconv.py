@@ -554,10 +554,14 @@ def _split_by_rules(blocks: List[Block], rules, size: int,
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import txtconv  # type: ignore
 
-    mode = getattr(rules, "mode", "simple")
+    mode = getattr(rules, "mode", "smart")
     if mode == "none":
         return [Chapter(fallback_title, 1, list(blocks))]
     if mode == "size":
+        return _chunk_blocks(blocks, fallback_title, int(getattr(rules, "size", size) or size))
+    if mode == "smart":
+        # DOCX 自带标题层级，不需要「猜哪一行是标题」——按样式切更可靠。
+        # 走到这里说明文档没有任何标题样式，退化为按字数均分（不猜）。
         return _chunk_blocks(blocks, fallback_title, int(getattr(rules, "size", size) or size))
 
     matcher = txtconv.build_matcher(rules)

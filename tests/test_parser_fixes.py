@@ -106,19 +106,16 @@ def test_catastrophic_regex_rejected():
             check(True, "灾难正则 %r 被拒绝" % pat)
 
 
-def test_builtin_presets_compile():
-    presets = splitmem.builtin_presets()
-    eq(len(presets), 13, "内置预设应为 13 条")
-    for p in presets:
-        params = p["params"]
-        pat = params.get("pattern") or params.get("extra")
-        if not pat:
-            continue
-        try:
-            txtconv.compile_user_regex(pat)
-            check(True, "预设 %s 的正则可编译" % p["name"])
-        except txtconv.TxtError as exc:
-            check(False, "预设 %s 的正则不应被护栏误杀：%s" % (p["name"], exc))
+def test_smart_families_compile():
+    """智能识别的每条候选族正则都必须能编译（2.0 用它们取代了 13 条预设）。"""
+    eq(len(txtconv._SMART_FAMILIES), 7, "智能识别应有 7 个候选族（含卷+章双层）")
+    for name, rx in txtconv._SMART_FAMILIES:
+        check(rx.pattern, "族 %s 有正则" % name)
+        txtconv.compile_user_regex(rx.pattern)
+        check(True, "族 %s 的正则可编译且未被护栏误杀" % name)
+    # 默认参数就是智能识别，不需要任何正则
+    eq(splitmem.DEFAULT_PARAMS["mode"], "smart", "默认切法是智能识别")
+    eq(splitmem.DEFAULT_PARAMS["pattern"], "", "默认不带正则")
 
 
 # --- P2-4(docx): document.xml 解析失败抛可读 DocxError ----------------------
@@ -153,7 +150,7 @@ def main():
         test_utf16_with_bom,
         test_newline_url_rejected,
         test_catastrophic_regex_rejected,
-        test_builtin_presets_compile,
+        test_smart_families_compile,
         test_docx_bad_xml_readable_error,
         test_yinyan_heading,
     ):

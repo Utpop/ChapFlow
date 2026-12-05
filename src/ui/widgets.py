@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
                                QMessageBox, QLabel, QLayout, QLineEdit, QListWidget,
                                QListWidgetItem, QPushButton, QRadioButton,
                                QSizePolicy, QSpinBox, QStyle, QStyledItemDelegate,
-                               QTreeView, QVBoxLayout, QWidget)
+                               QToolButton, QTreeView, QVBoxLayout, QWidget)
 
 from . import icons, splitmem
 from .models import COUNT_ROLE
@@ -833,12 +833,23 @@ class ChapterPreviewList(QListWidget):
 
 
 class SplitRulePanel(QWidget):
-    """TXT 分章规则面板：简易规则 / 正则 / 按字数 / 整段"""
+    """TXT 分章规则面板。
+
+    只有三个选项：
+
+      智能识别（默认）  由 txtconv.detect_headings 把所有标题族各切一遍，
+                        按「序号连续性 / 字数均匀度 / 章节数合理性 / 标题写法
+                        统一性 / 正文覆盖率」五维结构评分挑最像一本书的那套。
+      按字数均分        显式指定，不猜标题。
+      整段不切分        整篇一章。
+
+    「自定义标题规则」收进折叠的高级区：智能识别失败时才有必要用。
+    以前那套「简易规则（前缀+数字类型+单位+行首空格+附加规则）+ 正则表达式」
+    六个互相耦合的控件全部删掉了 —— 它们只解决同一个问题（这行是不是标题），
+    而这个问题现在由程序自己判断。
+    """
 
     changed = Signal()
-
-    UNIT_CHOICES = ["章", "节", "回", "篇", "集", "部", "卷"]
-    NUM_CHOICES = [("中英文数字", "any"), ("纯中文数字", "cn"), ("纯数字", "digit")]
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -850,121 +861,83 @@ class SplitRulePanel(QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(8)
 
-        # 预设：内置写法 + 用户自己存的；选中即套用（放在最上面，先挑写法再微调）
-        row_preset = QHBoxLayout()
-        row_preset.setSpacing(8)
-        row_preset.addWidget(self._muted("预设"))
-        self.preset_combo = QComboBox()
-        self.preset_combo.setMinimumWidth(140)   # 窄窗口时让位给其他控件，不硬撑宽度
-        self.preset_combo.setToolTip(
-            "常见写法一键套用（含卷/话/英文章节等复合预设）；\n"
-            "「保存当前…」可以把调好的规则存下来，下次直接选")
-        self.preset_combo.activated.connect(lambda *_: self._apply_preset())
-        row_preset.addWidget(self.preset_combo, 1)
-        self.btn_save_preset = self._icon_btn(
-            "save", "将当前规则保存为预设，后续可直接选用", self._save_preset)
-        row_preset.addWidget(self.btn_save_preset)
-        self.btn_del_preset = self._icon_btn(
-            "trash", "删除自行保存的预设（内置预设不可删除）", self._delete_preset)
-        row_preset.addWidget(self.btn_del_preset)
-        v.addLayout(row_preset)
-
-        # 简易规则
+        # ---- 三种切法 ----
         row1 = QHBoxLayout()
         row1.setSpacing(8)
-        self.rb_simple = QRadioButton("简易规则")
-        self.rb_simple.setChecked(True)
-        self.cb_indent = QCheckBox("行首空格")
-        self.cb_indent.setToolTip("仅将含缩进的行识别为标题，避免正文中的「第 X 章」引用被误判")
-        self.prefix_edit = QLineEdit("第")
-        self.prefix_edit.setFixedWidth(46)
-        self.prefix_edit.setToolTip("编号前的文字，例如「第」")
-        self.num_combo = QComboBox()
-        for text, key in self.NUM_CHOICES:
-            self.num_combo.addItem(text, key)
-        self.unit_combo = QComboBox()
-        self.unit_combo.addItems(self.UNIT_CHOICES)
-        self.unit_combo.setFixedWidth(64)
-        self.cb_builtin = QCheckBox("含常见写法")
-        self.cb_builtin.setChecked(True)
-        self.cb_builtin.setToolTip("同时识别序章、第一卷、Chapter N 等常见标题写法")
-        row1.addWidget(self.rb_simple)
-        row1.addWidget(self.cb_indent)
-        row1.addSpacing(6)
-        row1.addWidget(self._muted("前缀"))
-        row1.addWidget(self.prefix_edit)
-        row1.addWidget(self.num_combo)
-        row1.addWidget(self.unit_combo)
-        row1.addWidget(self.cb_builtin)
-        row1.addStretch(1)
-        v.addLayout(row1)
+        self.rb_smart = QRadioButton("智能识别")
+        self.rb_smart.setChecked(True)
+        self.rb_smart.setToolTip(
+            "自动判断这本书的标题写法（第N章 / 卷N / Chapter N / 1. / 序章…），\n"
+            "并用结构自洽性验证：序号要连续、章节字数要相近、正文不能丢。\n"
+            "识别不出标题时自动回退为按字数均分。")
+        row1.addWidget(self.rb_smart)
 
-        # 附加规则
-        row2 = QHBoxLayout()
-        row2.setSpacing(8)
-        row2.addSpacing(24)
-        row2.addWidget(self._muted("附加规则"))
-        self.extra_edit = QLineEdit()
-        self.extra_edit.setPlaceholderText(r"额外标题正则，例如 ^(番外|附录)\s+\S+")
-        row2.addWidget(self.extra_edit, 1)
-        btn_extra = self._icon_btn(
-            "file-import", "从文件导入：读取 TXT / 规则文件中的内容并填入左侧输入框",
-            lambda: self._load_pattern(self.extra_edit), size=18)
-        row2.addWidget(btn_extra)
-        v.addLayout(row2)
-
-        # 正则表达式
-        row3 = QHBoxLayout()
-        row3.setSpacing(8)
-        self.rb_regex = QRadioButton("正则表达式")
-        row3.addWidget(self.rb_regex)
-        self.regex_edit = QLineEdit()
-        self.regex_edit.setPlaceholderText(r"每命中一行即一章，例如 ^\s*第[一二三四五六七八九十\d]+章")
-        row3.addWidget(self.regex_edit, 1)
-        btn_regex = self._icon_btn(
-            "file-import", "从文件导入：读取文件中的正则表达式并填入左侧输入框",
-            lambda: self._load_pattern(self.regex_edit), size=18)
-        row3.addWidget(btn_regex)
-        v.addLayout(row3)
-
-        # 按字数 / 整段
-        row4 = QHBoxLayout()
-        row4.setSpacing(8)
         self.rb_size = QRadioButton("按字数均分")
         self.size_spin = QSpinBox()
         self.size_spin.setRange(500, 20000)
         self.size_spin.setSingleStep(500)
         self.size_spin.setValue(4000)
         self.size_spin.setSuffix(" 字")
-        self.rb_none = QRadioButton("整段不切分")
-        row4.addWidget(self.rb_size)
-        row4.addWidget(self._muted("每章约"))
-        row4.addWidget(self.size_spin)
-        row4.addSpacing(18)
-        row4.addWidget(self.rb_none)
-        row4.addStretch(1)
+        row1.addSpacing(14)
+        row1.addWidget(self.rb_size)
+        row1.addWidget(self._muted("每章约"))
+        row1.addWidget(self.size_spin)
 
-        # LLM 辅助识别（可选）：放在本行右端，不额外占一行高度
-        self.cb_llm = QCheckBox("LLM 辅助识别标题")
+        self.rb_none = QRadioButton("整段不切分")
+        row1.addSpacing(14)
+        row1.addWidget(self.rb_none)
+        row1.addStretch(1)
+
+        # LLM 辅助识别（可选）：智能识别的补充，放在本行右端
+        self.cb_llm = QCheckBox("LLM 辅助")
         self.cb_llm.setToolTip(
-            "将候选标题交由大模型复核：剔除正文里的误判、补出没写「第X章」的短标题。\n"
-            "仅复核标题行，正文不经过模型；未配置或调用失败时自动回退本地规则。\n"
-            "仅在「简易规则 / 正则表达式」下生效。")
+            "把候选标题交给大模型复核：剔除正文里的误判、补出没写「第X章」的短标题。\n"
+            "仅复核标题行，正文不经过模型；未配置或调用失败时自动回退本地规则。")
         self.btn_llm = self._icon_btn(
             "settings", "LLM 设置：服务地址、模型、API Key、超时与重试",
             self._open_llm_settings, size=19)
         self.llm_dot = StatusDot()
         self.llm_dot.setToolTip("LLM 状态：绿=就绪，黄=未启用，红=配置有问题；悬停看详情")
-        row4.addSpacing(18)
-        row4.addWidget(self.cb_llm)
-        row4.addWidget(self.llm_dot)
-        row4.addWidget(self.btn_llm)
-        v.addLayout(row4)
+        row1.addSpacing(14)
+        row1.addWidget(self.cb_llm)
+        row1.addWidget(self.llm_dot)
+        row1.addWidget(self.btn_llm)
+        v.addLayout(row1)
         self.cb_llm.toggled.connect(self._on_llm_toggled)
         self._refresh_llm_hint()
 
-        # 附加规则 / 正则：把敲过的写进补全候选（本地记忆）
-        self._attach_history(self.extra_edit, "extra")
+        # ---- 高级选项（默认折叠）：只有智能识别不管用时才需要 ----
+        self.adv_toggle = QToolButton()
+        self.adv_toggle.setText("高级选项")
+        self.adv_toggle.setCheckable(True)
+        self.adv_toggle.setChecked(False)
+        self.adv_toggle.setAutoRaise(True)
+        self.adv_toggle.setCursor(Qt.PointingHandCursor)
+        self.adv_toggle.setToolTip("自定义标题正则：智能识别不对时再手动指定")
+        self.adv_toggle.toggled.connect(self._on_adv_toggled)
+        row_adv = QHBoxLayout()
+        row_adv.setSpacing(8)
+        row_adv.addWidget(self.adv_toggle)
+        row_adv.addStretch(1)
+        v.addLayout(row_adv)
+
+        self.adv_box = QWidget()
+        row2 = QHBoxLayout(self.adv_box)
+        row2.setContentsMargins(24, 0, 0, 0)
+        row2.setSpacing(8)
+        row2.addWidget(self._muted("自定义标题规则"))
+        self.regex_edit = QLineEdit()
+        self.regex_edit.setPlaceholderText(r"每命中一行即一章，例如 ^\s*第[一二三四五六七八九十\d]+章")
+        self.regex_edit.setToolTip("填了就用它取代智能识别；留空则用智能识别")
+        row2.addWidget(self.regex_edit, 1)
+        btn_regex = self._icon_btn(
+            "file-import", "从文件导入：读取文件中的正则表达式并填入左侧输入框",
+            lambda: self._load_pattern(self.regex_edit), size=18)
+        row2.addWidget(btn_regex)
+        self.adv_box.setVisible(False)
+        v.addWidget(self.adv_box)
+
+        # 正则：把敲过的写进补全候选（本地记忆）
         self._attach_history(self.regex_edit, "regex")
 
         self.error_label = QLabel("")
@@ -972,16 +945,9 @@ class SplitRulePanel(QWidget):
         self.error_label.setVisible(False)
         v.addWidget(self.error_label)
 
-        for rb in (self.rb_simple, self.rb_regex, self.rb_size, self.rb_none):
+        for rb in (self.rb_smart, self.rb_size, self.rb_none):
             rb.toggled.connect(self._on_mode_changed)
-        for w in (self.cb_indent, self.prefix_edit, self.extra_edit, self.regex_edit,
-                  self.cb_builtin):
-            if hasattr(w, "textChanged"):
-                w.textChanged.connect(self._on_text_changed)
-            else:
-                w.toggled.connect(self._on_text_changed)
-        for w in (self.num_combo, self.unit_combo):
-            w.currentIndexChanged.connect(self._on_text_changed)
+        self.regex_edit.textChanged.connect(self._on_text_changed)
         self.size_spin.valueChanged.connect(self._on_text_changed)
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -990,9 +956,7 @@ class SplitRulePanel(QWidget):
 
         self._on_mode_changed()
         self._ready = True
-        self._rebuild_presets()
         self._restore_last()
-        # 高度按当前字体与 QSS 实时算：构造时定死会在高 DPI / 大字号下把最后一行挤出去
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
 
     def sizeHint(self):
@@ -1036,24 +1000,32 @@ class SplitRulePanel(QWidget):
             target.setText("|".join(lines) if len(lines) > 1 else lines[0])
 
     def _mode(self) -> str:
-        if self.rb_regex.isChecked():
-            return "regex"
+        """当前切法：smart / regex / size / none。
+
+        高级区里填了正则 → regex（用户显式覆盖智能识别）。
+        """
         if self.rb_size.isChecked():
             return "size"
         if self.rb_none.isChecked():
             return "none"
-        return "simple"
+        if self.regex_edit.text().strip():
+            return "regex"
+        return "smart"
+
+    def _on_adv_toggled(self, on: bool) -> None:
+        self.adv_box.setVisible(bool(on))
+        self.adv_toggle.setText("高级选项（已展开）" if on else "高级选项")
+        # 展开时布局高度会变，通知父级重新算
+        self.updateGeometry()
+        self.changed.emit()
 
     def _on_mode_changed(self, *_):
         mode = self._mode()
-        simple = mode == "simple"
-        for w in (self.cb_indent, self.prefix_edit, self.num_combo, self.unit_combo,
-                  self.extra_edit, self.cb_builtin):
-            w.setEnabled(simple)
-        self.regex_edit.setEnabled(mode == "regex")
         self.size_spin.setEnabled(mode == "size")
+        self.adv_toggle.setEnabled(mode in ("smart", "regex"))
+        self.regex_edit.setEnabled(mode in ("smart", "regex"))
         # 按字数 / 整段是显式指定的切法，LLM 不参与
-        llm_ok = mode in ("simple", "regex")
+        llm_ok = mode in ("smart", "regex")
         self.cb_llm.setEnabled(llm_ok)
         self.btn_llm.setEnabled(llm_ok)
         self._refresh_llm_hint()          # 圆点也跟着置灰
@@ -1119,9 +1091,7 @@ class SplitRulePanel(QWidget):
 
     def _validate(self) -> bool:
         import re
-        mode = self._mode()
-        pattern = (self.regex_edit.text() if mode == "regex" else
-                   self.extra_edit.text() if mode == "simple" else "")
+        pattern = self.regex_edit.text()
         if pattern.strip():
             try:
                 re.compile(pattern)
@@ -1136,38 +1106,39 @@ class SplitRulePanel(QWidget):
 
     # -- 本地记忆：预设 / 上次设置 / 输入历史 -----------------------------
     def params(self) -> dict:
-        """当前这套规则（用于存预设与记住上次）"""
-        return {"mode": self._mode(), "indent": self.cb_indent.isChecked(),
-                "prefix": self.prefix_edit.text().strip() or "第",
-                "numerals": self.num_combo.currentData(),
-                "unit": self.unit_combo.currentText(),
-                "extra": self.extra_edit.text().strip(),
+        """当前这套规则（用于记住上次）。
+
+        只存三个真正还在生效的键；旧的 simple/indent/prefix/numerals/unit/
+        extra/builtin 已随 UI 一起删掉，但老的 QSettings 里可能还有，
+        set_params 会安全忽略。
+        """
+        return {"mode": self._mode(),
                 "pattern": self.regex_edit.text().strip(),
-                "size": self.size_spin.value(),
-                "builtin": self.cb_builtin.isChecked()}
+                "size": self.size_spin.value()}
 
     def set_params(self, params: dict) -> None:
         p = dict(splitmem.DEFAULT_PARAMS, **(params or {}))
         self._loading = True
         try:
-            {"regex": self.rb_regex, "size": self.rb_size,
-             "none": self.rb_none}.get(p["mode"], self.rb_simple).setChecked(True)
-            self.cb_indent.setChecked(bool(p["indent"]))
-            self.prefix_edit.setText(str(p["prefix"]))
-            idx = self.num_combo.findData(p["numerals"])
-            self.num_combo.setCurrentIndex(idx if idx >= 0 else 0)
-            unit = str(p["unit"])
-            if self.unit_combo.findText(unit) < 0:
-                self.unit_combo.addItem(unit)
-            self.unit_combo.setCurrentText(unit)
-            self.extra_edit.setText(str(p["extra"]))
-            self.regex_edit.setText(str(p["pattern"]))
+            mode = str(p.get("mode") or "smart")
+            # 旧版模式迁移：simple / regex 一律落到「智能识别 + 自定义正则」
+            pattern = str(p.get("pattern") or p.get("extra") or "")
+            if mode not in ("smart", "regex", "size", "none"):
+                mode = "smart"
+            if mode in ("smart", "regex") and not pattern and p.get("prefix"):
+                # 老 simple 规则的 prefix/unit 组合还原成正则，用户数据不丢
+                prefix = str(p.get("prefix") or "第")
+                unit = str(p.get("unit") or "章")
+                if prefix or unit:
+                    pattern = r"^\s*%s\s*[0-9零〇一二三四五六七八九十百千万两]{1,8}\s*%s" % (
+                        re.escape(prefix), re.escape(unit))
+            {"size": self.rb_size, "none": self.rb_none}.get(mode, self.rb_smart).setChecked(True)
+            self.regex_edit.setText(pattern)
             self.regex_edit.setCursorPosition(0)   # 长正则从开头显示，别让人只看到尾巴
             try:
-                self.size_spin.setValue(int(p["size"]))
+                self.size_spin.setValue(int(p.get("size") or 4000))
             except (TypeError, ValueError):
                 pass
-            self.cb_builtin.setChecked(bool(p["builtin"]))
         finally:
             self._loading = False
         self._on_mode_changed()
@@ -1189,97 +1160,7 @@ class SplitRulePanel(QWidget):
             last = splitmem.load_last()
         except Exception:  # pragma: no cover
             last = None
-        # 没存过（或存的是旧版默认值）就用新默认：「中文标题通杀」
         self.set_params(last or splitmem.DEFAULT_PARAMS)
-        self._sync_preset()
-
-    def _sync_preset(self) -> None:
-        """让预设下拉显示当前命中的内置预设（对不上就停在「选一个预设…」）"""
-        cur = self.params()
-        keys = [k for k in splitmem.DEFAULT_PARAMS if k in cur]
-        idx = 0
-        try:
-            builtin = splitmem.builtin_presets()
-        except Exception:  # pragma: no cover
-            builtin = []
-        self.preset_combo.blockSignals(True)
-        try:
-            for i in range(1, self.preset_combo.count()):
-                data = self.preset_combo.itemData(i)
-                if not str(data).startswith("builtin\x1f"):
-                    continue
-                name = str(data).split("\x1f", 1)[1]
-                item = next((x for x in builtin if x["name"] == name), None)
-                if item and all(item["params"].get(k) == cur[k] for k in keys):
-                    idx = i
-                    break
-            self.preset_combo.setCurrentIndex(idx)
-        finally:
-            self.preset_combo.blockSignals(False)
-
-    def _rebuild_presets(self) -> None:
-        try:
-            builtin = splitmem.builtin_presets()
-            custom = splitmem.load_custom()
-        except Exception:  # pragma: no cover
-            builtin, custom = [], []
-        self.preset_combo.blockSignals(True)
-        self.preset_combo.clear()
-        self.preset_combo.addItem("选一个预设…", None)
-        for item in builtin:
-            # 注意：PySide6 存 tuple 取回来会变 list，findData(元组) 永远匹配不上，用字符串键
-            self.preset_combo.addItem("内置 · %s" % item["name"],
-                                      "builtin\x1f%s" % item["name"])
-        for item in custom:
-            self.preset_combo.addItem("我的 · %s" % item["name"],
-                                      "custom\x1f%s" % item["name"])
-        self.preset_combo.setCurrentIndex(0)
-        self.preset_combo.blockSignals(False)
-        self.btn_del_preset.setEnabled(False)
-
-    def _apply_preset(self) -> None:
-        data = self.preset_combo.currentData()
-        if not data or "\x1f" not in str(data):
-            return
-        kind, name = str(data).split("\x1f", 1)
-        items = splitmem.builtin_presets() if kind == "builtin" else splitmem.load_custom()
-        for item in items:
-            if item["name"] == name:
-                self.set_params(item["params"])
-                break
-        self.btn_del_preset.setEnabled(kind == "custom")
-
-    def _save_preset(self, name: str = "") -> None:
-        """存预设。测试可以直接传名字跳过输入框。"""
-        if not name:
-            name, ok = QInputDialog.getText(self, "保存为预设",
-                                            "预设名称（同名会覆盖）：", text="我的规则")
-            if not ok:
-                return
-        if not name.strip():
-            return
-        name = name.strip()
-        splitmem.add_custom(name, self.params())
-        self._rebuild_presets()
-        idx = self.preset_combo.findData("custom\x1f%s" % name)
-        if idx >= 0:
-            self.preset_combo.setCurrentIndex(idx)
-            self.btn_del_preset.setEnabled(True)
-
-    def _delete_preset(self, name: str = "") -> None:
-        """删预设。测试可以直接传名字跳过确认框。"""
-        if not name:
-            data = str(self.preset_combo.currentData() or "")
-            if not data.startswith("custom\x1f"):
-                QMessageBox.information(self, "删除预设",
-                                        "内置预设不可删除；仅可删除自行保存的预设。")
-                return
-            name = data.split("\x1f", 1)[1]
-            if QMessageBox.question(self, "删除预设",
-                                    "删除预设「%s」？" % name) != QMessageBox.Yes:
-                return
-        splitmem.remove_custom(name)
-        self._rebuild_presets()
 
     def _attach_history(self, edit, kind: str) -> None:
         """把敲过的规则记进补全候选（本地记忆，下次直接选）"""
@@ -1299,15 +1180,10 @@ class SplitRulePanel(QWidget):
 
     # -- 对外 ------------------------------------------------------------
     def rules(self):
-        mode = self._mode()
         return self._txtconv.SplitRules(
-            mode=mode, indent=self.cb_indent.isChecked(),
-            prefix=self.prefix_edit.text().strip() or "第",
-            numerals=self.num_combo.currentData(),
-            unit=self.unit_combo.currentText(),
-            extra=self.extra_edit.text().strip(),
+            mode=self._mode(),
             pattern=self.regex_edit.text().strip(),
-            size=self.size_spin.value(), builtin=self.cb_builtin.isChecked())
+            size=self.size_spin.value())
 
     def is_valid(self) -> bool:
         return self._validate()

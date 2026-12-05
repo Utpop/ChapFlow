@@ -556,7 +556,7 @@ def main():
     check(not _nb2.docx_row.isVisibleTo(_nb2), "此时标题级别下拉收起")
     check("按正文文本规则" in _nb2.file_meta.text(), "文件信息标注切分依据（%s）"
           % _nb2.file_meta.text())
-    _nb2.rule_panel.rb_regex.setChecked(True)
+    _nb2.rule_panel.adv_toggle.setChecked(True)
     _nb2.rule_panel.regex_edit.setText(r"^番外")
     _nb2.rule_panel.changed.emit(); app.processEvents()
     check([t for t, _m in _nb2.preview_list._titles] == ["前言", "番外 后记"],
@@ -728,14 +728,13 @@ def main():
     check(nb.title_edit.text() != "", "书名自动填充")
     check(nb.rule_panel.isVisibleTo(nb) and not nb.docx_row.isVisibleTo(nb),
           "TXT 模式显示分章规则面板")
-    # 1.2.10 起默认规则＝「中文标题通杀」（正则），开箱即可认出各种写法
+    # 2.0 起默认规则＝「智能识别」，开箱即可认出各种写法，无需任何参数
     import re as _re2
     from ui import splitmem as _SM
-    check(nb.rule_panel.rules().mode == "regex", "默认走「中文标题通杀」正则")
-    check(nb.rule_panel.rules().pattern == _SM.UNIVERSAL_PATTERN, "默认正则就是通杀表达式")
-    check(bool(_re2.compile(nb.rule_panel.rules().pattern)), "默认正则能编译")
-    check("中文标题通杀" in nb.rule_panel.preset_combo.currentText(),
-          "预设下拉默认停在「中文标题通杀」（%s）" % nb.rule_panel.preset_combo.currentText())
+    check(nb.rule_panel.rules().mode == "smart", "默认走「智能识别」")
+    check(nb.rule_panel.rules().pattern == "", "智能识别不需要任何正则参数")
+    check(nb.rule_panel.rb_smart.isChecked(), "单选按钮停在「智能识别」")
+    check(nb.rule_panel.rules().size == 4000, "按字数参数保留默认值 4000")
     nb2 = NewBookDialog(None, os.path.join(FIX, "sample.docx"))
     check(nb2.preview_list.count() == 2, "DOCX 预览识别 2 章")
     check(nb2.docx_row.isVisibleTo(nb2) and not nb2.rule_panel.isVisibleTo(nb2),
@@ -743,14 +742,13 @@ def main():
     # 11b) LLM 辅助切分：面板开关 + 设置对话框
     panel = nb.rule_panel
     # 面板里的操作全部图标化，文字只留悬停提示
-    for _name, _btn in (("保存预设", panel.btn_save_preset), ("删除预设", panel.btn_del_preset),
-                        ("LLM 设置", panel.btn_llm)):
+    for _name, _btn in (("LLM 设置", panel.btn_llm),):
         check(not _btn.text(), "%s 按钮不带文字" % _name)
         check(not _btn.icon().isNull(), "%s 按钮有图标" % _name)
         check(len(_btn.toolTip()) > 6, "%s 按钮的说明在 tooltip 里" % _name)
     check(sum(1 for b in panel.findChildren(QPushButton)
-              if b.objectName() == "IconButton") >= 5,
-          "面板至少 5 个图标按钮（保存/删除/两个导入/齿轮）")
+              if b.objectName() == "IconButton") >= 2,
+          "面板至少有图标按钮（高级区导入 / 齿轮）")
     check(panel.cb_llm.isVisibleTo(nb), "分章面板有「LLM 辅助识别标题」开关")
     check(not panel.cb_llm.isChecked(), "默认不启用 LLM（不联网）")
     check(panel.llm_options() is None, "未勾选时 llm_options() 返回 None")
@@ -767,8 +765,8 @@ def main():
     check(panel.llm_options() is None, "取消勾选后回到 None")
     panel.rb_size.setChecked(True)
     check(not panel.cb_llm.isEnabled(), "按字数模式下 LLM 开关置灰（不干预显式切法）")
-    panel.rb_simple.setChecked(True)
-    check(panel.cb_llm.isEnabled(), "切回简易规则后开关恢复可用")
+    panel.rb_smart.setChecked(True)
+    check(panel.cb_llm.isEnabled(), "切回智能识别后开关恢复可用")
 
     from ui.dialogs import LLMSettingsDialog
     llm_dlg = LLMSettingsDialog(nb)
@@ -1228,38 +1226,63 @@ def main():
           % win.preview_card.minimumWidth())
     check(sizes[0] >= 380, "预览列初始宽度更大（%s）" % sizes)
 
-    # 11h) 分章规则：预设与本地记忆
-    panel = win.rule_panel if hasattr(win, "rule_panel") else None
+    # 11h) 分章规则：智能识别 + 三种切法 + 本地记忆
     from ui.widgets import SplitRulePanel
+    import ui.splitmem as SM0
+    SM0.save_last(dict(SM0.DEFAULT_PARAMS))     # 从干净状态开始，别受上一次运行残留影响
     panel = SplitRulePanel()
-    check(panel.preset_combo.count() >= 7,
-          "预设下拉：占位 + 内置写法（%d 项）" % panel.preset_combo.count())
-    # 「中文标题通杀」预设：章/回/话/卷/序章/番外/数字编号/英文全部识别
-    import re as _re
-    _all = [panel.preset_combo.itemText(i) for i in range(panel.preset_combo.count())]
-    _hit = next((i for i, t in enumerate(_all) if "中文标题通杀" in t), -1)
-    check(_hit > 0, "内置预设里有「中文标题通杀」（%s）" % _all[:6])
-    panel.preset_combo.setCurrentIndex(_hit); panel._apply_preset()
-    _r = panel.rules()
-    check(_r.mode == "regex" and _r.pattern, "通杀预设是正则模式且带表达式")
-    check(_re.compile(_r.pattern), "通杀正则能编译")
-    _sample = ("序章 起\n正文\n\n第一章 雪夜\n正文\n\n第十二回 风起\n正文\n\n"
-               "第三话 相遇\n正文\n\n卷二 走向\n正文\n\n1、初见\n正文\n\n"
-               "楔子\n正文\n\n番外 后记\n正文\n\nChapter 3\n正文\n\nPrologue\n正文\n\n"
-               "这一章讲了什么？普通正文。\n")
+    check(panel.rb_smart.isChecked(), "默认选中「智能识别」")
+    check(panel._mode() == "smart", "默认 mode = smart")
+    check(not panel.adv_box.isVisibleTo(panel), "高级选项默认折叠，不占版面")
+    check(panel.rb_size is not None and panel.rb_none is not None,
+          "保留「按字数均分」「整段不切分」")
+    check(not hasattr(panel, "cb_indent"), "「行首空格」等旧控件已删除")
+    check(not hasattr(panel, "prefix_edit"), "「前缀」输入框已删除")
+    check(not hasattr(panel, "num_combo"), "「数字类型」下拉已删除")
+    check(not hasattr(panel, "unit_combo"), "「单位」下拉已删除")
+    check(not hasattr(panel, "extra_edit"), "「附加规则」输入框已删除")
+    check(not hasattr(panel, "preset_combo"), "预设下拉已删除")
+
+    # 智能识别：中文多写法一次覆盖
     import txtconv as _TX
-    _chs, _st = _TX.split_chapters(_sample, "book", para_mode="blank", rules=_r)
-    check(len(_chs) == 10, "通杀预设切出 10 章（%d）" % len(_chs))
-    check(all(not c.title.startswith("这一章") for c in _chs), "正文里提到「这一章」不会被误判")
-    idx = panel.preset_combo.findData("builtin\x1fChapter N（正则）")
-    panel.preset_combo.setCurrentIndex(idx)
-    panel._apply_preset()
-    check(panel._mode() == "regex", "套用预设切到正则模式")
-    check(panel.regex_edit.text() == r"^\s*Chapter\s*[0-9]+", "预设带出正则表达式")
-    panel._save_preset("测试规则")
-    check("custom\x1f测试规则" in [panel.preset_combo.itemData(i)
-                                   for i in range(panel.preset_combo.count())],
-          "保存的预设出现在下拉里")
+    _sample = ("序章 起\n正文正文正文正文正文正文正文正文。\n\n"
+               "第一章 雪夜\n正文正文正文正文正文正文正文正文。\n\n"
+               "第二章 风起\n正文正文正文正文正文正文正文正文。\n\n"
+               "第三章 相遇\n正文正文正文正文正文正文正文正文。\n")
+    _chs, _st = _TX.split_chapters(_sample, "book", para_mode="blank",
+                                   rules=_TX.SplitRules(mode="smart"))
+    check(len(_chs) == 4, "智能识别切出序章+3 章（%d）" % len(_chs))
+    check(_chs[0].title.startswith("序章"), "序章被认出（%s）" % _chs[0].title)
+    check(_st.get("smart", {}).get("family") == "第N章",
+          "命中「第N章」族（%s）" % _st.get("smart", {}).get("family"))
+
+    # 标题带感叹号/问号不再漏（回归：第01章 …卓艾！）
+    _bang = ("第01章 约拍！\n正文正文正文正文正文正文正文正文。\n\n"
+             "第02章 第二炮！\n正文正文正文正文正文正文正文正文。\n\n"
+             "第03章 终结？\n正文正文正文正文正文正文正文正文。\n")
+    _bc, _ = _TX.split_chapters(_bang, "b", para_mode="blank",
+                                rules=_TX.SplitRules(mode="smart"))
+    check(len(_bc) == 3, "带 ！？ 的标题全部识别（%d）" % len(_bc))
+    check(_bc[0].title.startswith("第01章"), "首章没被漏掉（%s）" % _bc[0].title)
+    check(not any(c.title == "前言" for c in _bc), "不再凭空产生「前言」")
+
+    # 正文里的假标题被序号单调性剔除
+    _fake = ("第01章 开始\n" + "正文。" * 40 + "\n\n他翻开第2章看了看。\n\n"
+             "第1章 这里不是标题\n\n" + "正文。" * 40 + "\n\n"
+             "第03章 结束\n\n" + "正文。" * 40 + "\n")
+    _fc, _ = _TX.split_chapters(_fake, "b", para_mode="blank",
+                                rules=_TX.SplitRules(mode="smart"))
+    check(len(_fc) == 2, "正文里的假标题被剔除（%d）" % len(_fc))
+    check(all("不是标题" not in c.title for c in _fc), "假标题没进章节列表")
+
+    # 高级选项：填了正则就覆盖智能识别
+    panel.adv_toggle.setChecked(True)
+    app.processEvents()
+    panel.regex_edit.setText(r"^\s*Chapter\s*[0-9]+")
+    check(panel._mode() == "regex", "填了正则 → 切到 regex 覆盖智能识别")
+    panel.regex_edit.setText("")
+    check(panel._mode() == "smart", "清空正则 → 回到智能识别")
+
     # 上次设置：改动 → 存 → 新面板恢复
     panel.rb_size.setChecked(True)
     panel.size_spin.setValue(1500)
@@ -1267,31 +1290,26 @@ def main():
     panel2 = SplitRulePanel()
     check(panel2._mode() == "size" and panel2.size_spin.value() == 1500,
           "新面板恢复上次的分章设置")
+
     # 输入历史
+    panel2.rb_smart.setChecked(True)
     panel2.regex_edit.setText(r"^\s*序章")
     panel2.regex_edit.editingFinished.emit()   # 模拟焦点离开：此刻才记入历史
     import ui.splitmem as SM
     check(r"^\s*序章" in SM.load_history("regex"), "敲过的正则记进历史")
-    # 11d) 升级迁移：记忆里存的是旧版默认值 → 直接用新默认「通杀」；自己调过的保留
+
+    # 11d) 升级迁移：老默认值让位给「智能识别」；自己调过的保留
     SM.save_last(dict(SM.LEGACY_DEFAULT))
     check(SM.load_last() is None, "旧版默认值不再作为「上次设置」恢复")
     panel3 = SplitRulePanel()
-    check(panel3._mode() == "regex" and panel3.regex_edit.text() == SM.UNIVERSAL_PATTERN,
-          "升级后默认规则就是「中文标题通杀」，不用手动选")
-    check("中文标题通杀" in panel3.preset_combo.currentText(),
-          "预设下拉同步显示通杀（%s）" % panel3.preset_combo.currentText())
-    SM.save_last(dict(SM.DEFAULT_PARAMS, unit="回"))
+    check(panel3._mode() == "smart", "升级后默认就是「智能识别」，不用手动选")
+    SM.save_last({"mode": "size", "pattern": "", "size": 2500})
     check(SM.load_last() is not None, "自己调过的规则仍会被记住")
     panel4 = SplitRulePanel()
-    check(panel4.unit_combo.currentText() == "回", "自调规则照旧恢复（%s）"
-          % panel4.unit_combo.currentText())
-    check(panel4.preset_combo.currentIndex() == 0, "对不上任何预设时下拉回到占位项")
-
-    # 清理：删掉测试预设
-    panel2._delete_preset("测试规则")
+    check(panel4._mode() == "size" and panel4.size_spin.value() == 2500,
+          "自调规则照旧恢复")
+    panel2.set_params(dict(SM.DEFAULT_PARAMS))
     panel2._autosave()
-    check("测试规则" not in [it["name"] for it in SM.load_custom()],
-          "删除预设生效")
 
     # 11g) 打开书籍的性能相关行为：展开策略、预览延迟、按钮刷新合并、旧书释放
     def _open_sync(path, expect=None):

@@ -5515,21 +5515,33 @@ def cmd_validate(args) -> int:
 
 
 def _rules_from_args(args):
-    """把命令行里的分章规则参数转成 txtconv.SplitRules（未指定则返回 None）"""
+    """把命令行里的分章规则参数转成 txtconv.SplitRules。
+
+    2.0 起默认是「智能识别」（mode="smart"）：不传任何分章参数时由引擎
+    自己判断标题族，不再需要用户在命令行拼 prefix/unit/numerals。
+    显式给了 --pattern 才走 regex；老参数 --prefix/--unit 仍兼容，
+    会被翻译成等价正则，避免既有脚本失效。
+    """
     import txtconv  # type: ignore
-    if not any([getattr(args, "pattern", None), getattr(args, "indent", False),
-                getattr(args, "prefix", None), getattr(args, "unit", None),
-                getattr(args, "numerals", None)]):
-        return None
     if getattr(args, "pattern", None):
         return txtconv.SplitRules(mode="regex", pattern=args.pattern,
                                   size=getattr(args, "size", 4000))
-    return txtconv.SplitRules(
-        mode="simple", indent=bool(getattr(args, "indent", False)),
-        prefix=args.prefix or "第",
-        numerals=args.numerals or "any",
-        unit=args.unit or "章",
-        size=getattr(args, "size", 4000))
+    legacy = [getattr(args, "indent", False), getattr(args, "prefix", None),
+              getattr(args, "unit", None), getattr(args, "numerals", None)]
+    if any(legacy):
+        # 老写法：prefix + unit 组合还原成正则（indent/numerals 也一并尊重）
+        import re as _re
+        prefix = args.prefix or "第"
+        unit = args.unit or "章"
+        numerals = args.numerals or "any"
+        num = {"cn": r"[零〇一二三四五六七八九十百千两]{1,8}",
+               "digit": r"[0-9]{1,8}"}.get(numerals,
+                                            r"[零〇一二三四五六七八九十百千万两0-9]{1,8}")
+        head = r"^\s+" if getattr(args, "indent", False) else r"^\s*"
+        pattern = head + _re.escape(prefix) + r"\s*" + num + r"\s*" + _re.escape(unit)
+        return txtconv.SplitRules(mode="regex", pattern=pattern,
+                                  size=getattr(args, "size", 4000))
+    return txtconv.SplitRules(mode="smart", size=getattr(args, "size", 4000))
 
 
 def _llm_options(args):

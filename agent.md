@@ -114,7 +114,7 @@
 | `reader.py` | 545 | `EpubView`（`epub:/` 资源加载）、`ReaderWindow`（阅读+改正文）、`ChapterPreview` |
 | `theme.py` / `tokens.py` | 567 / 46 | QSS 生成 / 颜色尺寸字体令牌 |
 | `icons.py` / `fonts.py` / `paths.py` | 251 / 51 / 32 | SVG 图标（运行时染色）、字体回退、资源路径（兼容 PyInstaller） |
-| `splitmem.py` | 302 | 分章规则预设与记忆（QSettings） |
+| `splitmem.py` | ~130 | 分章规则记忆（QSettings）：上次设置 + 正则输入历史 |
 | `jobs.py` | 102 | `run_blocking()`：把阻塞任务丢进 QThread + 局部事件循环，UI 可重绘可取消 |
 
 ### 2.3 测试 `tests/`
