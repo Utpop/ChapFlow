@@ -1032,18 +1032,18 @@ class SplitRulePanel(QWidget):
         self.mode_hint.setObjectName("FieldLabel")
         self.mode_hint.setContentsMargins(1, 0, 0, 0)
         v.addWidget(self.mode_hint)
-        gap(14)
 
-        # ---- 附加开关区：细线 + 「LLM 辅助 / 高级选项」 ----
+        # ---- 附加开关区：「LLM 辅助 / 高级选项」----
         #
-        # 整块装进一个容器，隐藏时连同上方的间距一起消失。
-        # 以前细线、两个 gap、开关行各自独立挂在主布局上：按「整段不切分」时
-        # 开关行隐藏了，但 gap(14)+gap(12)+gap(10) 还在，说明文字下方凭空多出
-        # 36px 空白，看起来像还有内容没加载出来。
+        # 这块（含它与说明文字之间的 14px 间距）整块装进一个容器。
+        # 间距必须放在容器内部 —— 放在外面时，容器隐藏了间距还在，
+        # 「按字数均分」「整段不切分」两种模式下说明文字下方就凭空多出
+        # 一块空白（就是之前反复出现的那块）。
         self.extras = QWidget()
         ex = QVBoxLayout(self.extras)
         ex.setContentsMargins(0, 0, 0, 0)
         ex.setSpacing(0)
+        ex.addSpacing(14)
 
         row3 = QHBoxLayout()
         row3.setSpacing(10)
