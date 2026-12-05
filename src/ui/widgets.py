@@ -959,6 +959,9 @@ class SplitRulePanel(QWidget):
       按字数均分        显式指定，不猜标题。
       整段不切分        整篇一章。
 
+    「LLM 辅助 / 高级选项（自定义标题规则）」是次要开关，排在分段控件
+    同一行的最右侧 —— 它们不占额外的行，切换切法时面板高度也不变。
+
     「自定义标题规则」收进折叠的高级区：智能识别失败时才有必要用。
     以前那套「简易规则（前缀+数字类型+单位+行首空格+附加规则）+ 正则表达式」
     六个互相耦合的控件全部删掉了 —— 它们只解决同一个问题（这行是不是标题），
@@ -980,11 +983,18 @@ class SplitRulePanel(QWidget):
         def gap(px: int) -> None:
             v.addSpacing(px)
 
-        # ---- 第一行：切法选择 + 参数（同一个视觉组）----
+        # ---- 唯一的一行：切法 + 参数 + 附加开关 ----
         #
-        # 参数原来单独占一行，离它所修饰的选项隔了一整行，看不出从属关系。
-        # 现在「每章约 [4000 字]」直接排在同一行的分段控件右侧，
-        # 只在选「按字数均分」时出现 —— 出现位置就在被修饰的选项旁边。
+        # 这一行同时装三样东西，因为它们都是「本次切法」的输入，而且都是 36px 高：
+        #
+        #   左：分段控件（智能识别 / 按字数均分 / 整段不切分）
+        #   中：「每章约 [4000 字]」，只在按字数时出现，就在它所修饰的选项右边
+        #   右：「LLM 辅助 ● ⚙   > 高级选项」—— 次要开关，靠右收尾
+        #
+        # 以前附加开关独占一整行（36px）外加它上方的 14px 间距，而说明文字
+        # 又单独一行 —— 那一整行加间距 50px 全部落在说明与「段落模式」之间，
+        # 就是反复出现的那块空白。收进同一行后它彻底消失：
+        # 三种切法下面板高度都是 56px，切换时界面不再上下跳。
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(12)
@@ -994,10 +1004,6 @@ class SplitRulePanel(QWidget):
             tip="智能识别：自动判断这本书的标题写法，并用结构自洽性验证")
         self.chips.changed.connect(self._on_chip_changed)
         top.addWidget(self.chips, 0, Qt.AlignLeft)
-
-        # 说明紧跟选项右侧（不是推到行尾）：它讲的是「刚选的那个」，
-        # 靠太远就脱节了。留 16px 间距正好是一眼的距离。
-        top.addSpacing(4)
 
         self.size_row = QWidget()
         sr = QHBoxLayout(self.size_row)
@@ -1021,29 +1027,15 @@ class SplitRulePanel(QWidget):
         sr.addWidget(self.size_spin)
         self.size_row.setVisible(False)
         top.addWidget(self.size_row, 0, Qt.AlignVCenter)
-        top.addStretch(1)
-        v.addLayout(top)
-        gap(6)
 
-        # 说明：单独一行、一句话，跟在选项下面。
-        # 试过放右侧同一行 —— 选项行加说明超出宽度时会把分段控件挤成两行，
-        # 比多一行更糟。一句话的注解放在被注解的东西下面是最稳的。
-        self.mode_hint = _WrapLabel()
-        self.mode_hint.setObjectName("FieldLabel")
-        self.mode_hint.setContentsMargins(1, 0, 0, 0)
-        v.addWidget(self.mode_hint)
-
-        # ---- 附加开关区：「LLM 辅助 / 高级选项」----
+        # ---- 附加开关（同一行最右侧）----
         #
-        # 这块（含它与说明文字之间的 14px 间距）整块装进一个容器。
-        # 间距必须放在容器内部 —— 放在外面时，容器隐藏了间距还在，
-        # 「按字数均分」「整段不切分」两种模式下说明文字下方就凭空多出
-        # 一块空白（就是之前反复出现的那块）。
+        # 单独一个容器，隐藏时整块不参与布局，不会像 addSpacing 那样
+        # 留下一段无主的间距。里面只有一个 QHBoxLayout，没有纵向间距。
         self.extras = QWidget()
-        ex = QVBoxLayout(self.extras)
+        ex = QHBoxLayout(self.extras)
         ex.setContentsMargins(0, 0, 0, 0)
         ex.setSpacing(0)
-        ex.addSpacing(14)
 
         row3 = QHBoxLayout()
         row3.setSpacing(10)
@@ -1069,17 +1061,33 @@ class SplitRulePanel(QWidget):
         self.adv_toggle.setToolTip("自定义标题正则：智能识别不对时再手动指定")
         self.adv_toggle.toggled.connect(self._on_adv_toggled)
         row3.addWidget(self.adv_toggle)
-        row3.addStretch(1)
         ex.addLayout(row3)
-        ex.addSpacing(10)
-        v.addWidget(self.extras)
+
+        # 开关靠右收尾：左边分段控件 + 参数占主位，次要开关不抢视线。
+        # 这一行的伸缩只放在开关之前，分段控件与参数保持紧贴。
+        top.addStretch(1)
+        top.addWidget(self.extras, 0, Qt.AlignVCenter)
+        v.addLayout(top)
+        gap(6)
+
+        # 说明：单独一行、一句话，跟在选项下面。
+        # 放右侧同一行试过 —— 选项 + 参数 + 开关 + 说明超出宽度时会把
+        # 分段控件挤成两行，比多一行更糟。注解放在被注解的东西下面最稳。
+        self.mode_hint = _WrapLabel()
+        self.mode_hint.setObjectName("FieldLabel")
+        self.mode_hint.setContentsMargins(1, 0, 0, 0)
+        v.addWidget(self.mode_hint)
+
         self.cb_llm.toggled.connect(self._on_llm_toggled)
         self._refresh_llm_hint()
 
         # ---- 高级选项内容（默认折叠）----
+        # 与开关行之间的 10px 属于 adv_box 自己（内容边距），不属于面板：
+        # 面板的间距是 0，任何挂在外面的 addSpacing 都会在 adv_box 折叠后
+        # 变成面板底部一段无法解释的空白。
         self.adv_box = QWidget()
         row2 = QHBoxLayout(self.adv_box)
-        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setContentsMargins(0, 10, 0, 0)
         row2.setSpacing(8)
         row2.addWidget(self._muted("自定义标题规则"))
         self.regex_edit = QLineEdit()
@@ -1203,7 +1211,8 @@ class SplitRulePanel(QWidget):
         self.size_row.setVisible(base == "size")
         self.adv_toggle.setVisible(base in ("smart", "regex"))
         # 「按字数 / 整段」是显式指定的切法，LLM 与高级正则都不参与 ——
-        # 整块（细线 + 开关行）一起隐藏，连同上方的间距，不留空壳。
+        # 这一组开关整块隐藏。它现在和分段控件同一行，隐藏它只会让
+        # 那一行右侧空出来，面板高度不变（三种切法都是 56px）。
         extras_ok = base in ("smart", "regex")
         self.extras.setVisible(extras_ok)
         self.cb_llm.setEnabled(extras_ok)

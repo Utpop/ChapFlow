@@ -792,6 +792,53 @@ def main():
     check(panel_e.geometry().y() + panel_e.height() <= nb_e.para_row.geometry().y(),
           "面板不压到「段落」那一行")
     check(not nb_e.docx_row.isVisibleTo(nb_e), "空状态下不显示「每章从哪级标题开始」")
+
+    # 11c-2) 切法切换不得改变面板高度
+    #
+    # 曾经「LLM 辅助 / 高级选项」独占一行（36px）+ 上方 14px 间距，
+    # 而按字数 / 整段两种切法会把它整行隐藏 —— 面板高度 116 → 56，
+    # 下面的所有内容跟着上下跳 60px。现在它们并进分段控件那一行，
+    # 三种切法下面板必须是同一个高度。
+    _heights = {}
+    for _mode in ("smart", "size", "none"):
+        panel_e.chips.setValue(_mode)
+        panel_e._on_mode_changed()
+        QApplication.processEvents()
+        QApplication.processEvents()
+        _heights[_mode] = panel_e.height()
+    check(len(set(_heights.values())) == 1,
+          "三种切法下面板等高（%s）" % _heights)
+    check(panel_e.height() <= 60,
+          "面板只占一行选项 + 一行说明（%d ≤ 60）" % panel_e.height())
+
+    # 切换切法时，面板之后的控件位置不得移动
+    panel_e.chips.setValue("smart")
+    panel_e._on_mode_changed()
+    QApplication.processEvents()
+    _y_smart = nb_e.para_row.mapTo(nb_e, nb_e.para_row.rect().topLeft()).y()
+    panel_e.chips.setValue("none")
+    panel_e._on_mode_changed()
+    QApplication.processEvents()
+    _y_none = nb_e.para_row.mapTo(nb_e, nb_e.para_row.rect().topLeft()).y()
+    check(_y_smart == _y_none,
+          "切换切法后「段落模式」不位移（%d vs %d）" % (_y_smart, _y_none))
+
+    # 次要开关与分段控件同处一行：横向排在它右边，且不产生额外行高
+    panel_e.chips.setValue("smart")
+    panel_e._on_mode_changed()
+    QApplication.processEvents()
+    check(panel_e.cb_llm.isVisibleTo(nb_e), "智能识别下显示 LLM 开关")
+    check(panel_e.cb_llm.mapTo(panel_e, panel_e.cb_llm.rect().topLeft()).y()
+          < panel_e.chips.mapTo(panel_e, panel_e.chips.rect().bottomLeft()).y(),
+          "LLM 开关与分段控件同一行（不是下方另起一行）")
+    check(panel_e.cb_llm.mapTo(panel_e, panel_e.cb_llm.rect().topLeft()).x()
+          > panel_e.chips.mapTo(panel_e, panel_e.chips.rect().topRight()).x(),
+          "LLM 开关排在分段控件右侧")
+    panel_e.chips.setValue("size")
+    panel_e._on_mode_changed()
+    QApplication.processEvents()
+    check(not panel_e.cb_llm.isVisibleTo(nb_e), "按字数时不显示 LLM 开关（不干预显式切法）")
+    check(panel_e.height() <= 60, "隐藏后仍是一行高度（%d）" % panel_e.height())
     nb_d = NewBookDialog(None, os.path.join(FIX, "sample.docx"))
     check(nb_d.docx_row.isVisibleTo(nb_d), "DOCX 模式显示标题级别下拉")
     check(nb_d.level_combo.currentData() == 1, "默认以 1 级标题切章")

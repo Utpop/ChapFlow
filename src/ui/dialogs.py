@@ -28,6 +28,15 @@ PARA_TIPS = {
     "indent": "行首含两个空格或缩进即视为新段落，无缩进则视为上一段的续行。适用于段首空两格、段间无空行的排版。",
 }
 
+#: 同一张卡片里「组与组」之间的唯一间距。
+#:
+#: 之前三张卡片各写各的：追加用 Card 默认 10px + addSpacing(12) + addSpacing(4)，
+#: 转换用 10px，新建章节用 6px + addSpacing(12)。同一件事有四种数字，
+#: 并且 addSpacing 是「叠加」的 —— 卡片间距 10px 之外再加 12px，
+#: 实际渲染出 22px，比旁边那组多出一倍，看上去像少画了东西。
+#: 现在卡片体内的 spacing 一律用这个值，组间隔统一，也不再叠加。
+GROUP_GAP = 12
+
 import chapflow as CF
 import docxconv as DX
 import txtconv as TX
@@ -564,7 +573,11 @@ class ImportDialog(_PreviewZoomMixin, QDialog):
         super().showEvent(event)
         if not getattr(self, "_fitted", False):
             self._fitted = True
-            _fit_to_content(self, self._body, 900, min_width_hard=620)
+            # 最小宽度按「切分与段落」卡片的真实最小宽度定（657 + 卡片内边距 36
+            # + 页面左右 44 ≈ 737）。写 620 时卡片会被压到 619 宽，而它里面
+            # 那行「编码」勾选组的最小宽度是 619、分段行是 369 —— 右端直接被裁掉，
+            # 表现为「高级选项」和编码下拉框缺一截。
+            _fit_to_content(self, self._body, 900, min_width_hard=746)
 
     # -- UI --------------------------------------------------------------
     def _build(self) -> None:
@@ -614,6 +627,10 @@ class ImportDialog(_PreviewZoomMixin, QDialog):
         # 以前这些混在一张卡片里、每行间距都不同，看不出哪几项是一组的。
         opt = Card("切分与段落")
         opt.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        # 卡片里每一层都是「一组设置」，组与组之间只允许一个间距值。
+        # 以前这里是 Card 默认的 10px + 各处 addSpacing(12) / addSpacing(4)，
+        # 两套数字叠加，同一个卡片里的三组间隔分别是 22 / 14 / 10px。
+        opt.body().setSpacing(GROUP_GAP)
 
         # DOCX：先选「章节依据」，再用下面同一套切分规则 / 标题层级
         self.rb_style = QRadioButton("按 Word 标题样式")
@@ -650,7 +667,6 @@ class ImportDialog(_PreviewZoomMixin, QDialog):
         opt.body().addWidget(self.docx_row)
         self.docx_row.setVisible(False)      # 选到 DOCX 才显示
         self._card_opt = opt
-        opt.body().addSpacing(12)
 
         # ---- ② 段落与编码 ----
         self.para_block = _section_block("段落模式", "正文按什么规则划分段落")
@@ -685,7 +701,6 @@ class ImportDialog(_PreviewZoomMixin, QDialog):
         checks.addWidget(self.cb_encoding)
         checks.addWidget(self.enc_combo)
         checks.addStretch(1)
-        opt.body().addSpacing(4)
         opt.body().addLayout(checks)
         lay.addWidget(opt)
 
@@ -972,7 +987,7 @@ class AddChapterDialog(QDialog):
         meta.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
         # 三组内容之间的间距拉开：卡片的默认 10px 让「插入位置 / 标题 / 分段方式」
         # 看起来像三行同级字段，而它们其实是三个不同层面的设置。
-        meta.body().setSpacing(6)
+        meta.body().setSpacing(GROUP_GAP)
 
         # 插入位置放最上面：平铺标签，所有可选位置一眼看全
         pos_opts = [("加到目录末尾", "end")]
@@ -985,7 +1000,6 @@ class AddChapterDialog(QDialog):
             tip="新章节在目录里的位置；插入位置非法时会给出提示且不写入")
         pos_block.add(self.pos_chips)
         meta.body().addWidget(pos_block)
-        meta.body().addSpacing(12)
 
         # 标题也用同样的「小标题在上、控件在下」分组，与插入位置、分段方式一致；
         # 以前它是「标签在左、输入框在右」的横向行，三组里的排法独一份。
@@ -996,7 +1010,6 @@ class AddChapterDialog(QDialog):
         self.title_edit.setClearButtonEnabled(True)
         title_block.add(self.title_edit)
         meta.body().addWidget(title_block)
-        meta.body().addSpacing(12)
 
         para_block = _section_block("分段方式", "正文按什么规则划分段落")
         self.para_chips = ChoiceChips(
@@ -1867,8 +1880,8 @@ class NewBookDialog(_PreviewZoomMixin, QDialog):
 
         body = QWidget()
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(22, 14, 22, 14)
-        lay.setSpacing(10)
+        lay.setContentsMargins(22, 16, 22, 16)
+        lay.setSpacing(14)
         self._body = body
         root.addWidget(_scrollable(body), 1)
 
@@ -1929,6 +1942,7 @@ class NewBookDialog(_PreviewZoomMixin, QDialog):
         self._card_opt = opt
         # 纵向 Minimum：卡片的实际高度跟随内容（Fixed 会把分章面板压扁，行与行叠在一起）
         opt.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        opt.body().setSpacing(GROUP_GAP)
         self.rule_panel = SplitRulePanel()
         self.rule_panel.changed.connect(self._load_preview)
         opt.body().addWidget(self.rule_panel)
@@ -1945,12 +1959,11 @@ class NewBookDialog(_PreviewZoomMixin, QDialog):
         opt.body().insertWidget(1, self.docx_basis)   # 0 是卡片标题行，插在它下面
         self.docx_basis.setVisible(False)
 
-        # ---- 分隔线：切分方式 → 段落与编码 ----
-        _hr = QFrame()
-        _hr.setObjectName("Hr")
-        _hr.setFixedHeight(1)
-        opt.body().addWidget(_hr)
-
+        # 这里原来有一条 1px 分隔线。三张卡片现在用同一套分组节奏
+        # （组间只靠 GROUP_GAP 的一个间距 + 小标题断开），
+        # 只在这一页画线的结果是：同一件事在三页里长得不一样，
+        # 而且这条线自己还额外占 1px + 两个间距，把组的节奏又岔开一档。
+        #
         # 段落模式用分段控件，与上面的切分方式交互一致
         self.para_row = _section_block("段落模式", "正文按什么规则划分段落")
         self.para_chips = _para_chips(self.PARAS, "line", PARA_TIPS)
@@ -1971,7 +1984,6 @@ class NewBookDialog(_PreviewZoomMixin, QDialog):
         self.enc_combo.setToolTip("自动识别错乱时才需要手动指定")
         misc.addWidget(self.enc_combo)
         misc.addStretch(1)
-        opt.body().addSpacing(4)
         opt.body().addLayout(misc)
 
         # 独立一行：切分依据是「标题样式」时也可能出现超长标题（段落被设成标题样式）
