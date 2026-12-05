@@ -682,7 +682,8 @@ class ImportDialog(_PreviewZoomMixin, QDialog):
              ("放到最前面（第 1 位）", "1")],
             value="end",
             tip="新章节在目录中的位置；位置非法时将给出提示且不写入")
-        pos_row.addWidget(self.pos_chips, 1)
+        pos_row.addWidget(self.pos_chips, 0, Qt.AlignLeft)
+        pos_row.addStretch(1)
         pos_card.body().addLayout(pos_row)
         lay.addWidget(pos_card)
 
@@ -949,21 +950,22 @@ class AddChapterDialog(QDialog):
         root.addWidget(body, 1)
 
         meta = Card("章节信息")
-        meta.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        meta.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        # 三组内容之间的间距拉开：卡片的默认 10px 让「插入位置 / 标题 / 分段方式」
+        # 看起来像三行同级字段，而它们其实是三个不同层面的设置。
+        meta.body().setSpacing(6)
 
         # 插入位置放最上面：平铺标签，所有可选位置一眼看全
         pos_opts = [("加到目录末尾", "end")]
         if self.selected_path:
             pos_opts.append(("接在所选目录项之后", "after"))
         pos_opts.append(("放到最前面（第 1 位）", "1"))
-        pos_row = QHBoxLayout()
-        pos_row.setSpacing(10)
-        pos_row.addWidget(self._label("插入位置"))
+        meta.body().addWidget(_section("插入位置", "新章节在目录里的位置；位置非法时会给出提示且不写入"))
         self.pos_chips = ChoiceChips(
             pos_opts, value="after" if self.selected_path else "end",
             tip="新章节在目录里的位置；插入位置非法时会给出提示且不写入")
-        pos_row.addWidget(self.pos_chips, 1)
-        meta.body().addLayout(pos_row)
+        meta.body().addWidget(self.pos_chips)
+        meta.body().addSpacing(6)
 
         trow = QHBoxLayout()
         trow.setSpacing(10)
@@ -974,20 +976,15 @@ class AddChapterDialog(QDialog):
         self.title_edit.setClearButtonEnabled(True)
         trow.addWidget(self.title_edit, 1)
         meta.body().addLayout(trow)
+        meta.body().addSpacing(6)
 
-        parow = QHBoxLayout()
-        parow.setSpacing(16)
-        parow.addWidget(self._label("分段方式"))
-        self.para_btns = {}
-        for key, text in self.PARAS.items():
-            rb = QRadioButton(text)
-            rb.setChecked(key == "auto")
-            rb.setToolTip(self.PARA_TIPS.get(key, ""))
-            rb.toggled.connect(self._sync_state)
-            self.para_btns[key] = rb
-            parow.addWidget(rb)
-        parow.addStretch(1)
-        meta.body().addLayout(parow)
+        meta.body().addWidget(_section("分段方式", "正文按什么规则划分段落"))
+        self.para_chips = ChoiceChips(
+            [(text, key) for key, text in self.PARAS.items()], "auto",
+            tip="段落如何划分\n\n" + "\n".join(
+                "%s：%s" % (self.PARAS[k], self.PARA_TIPS.get(k, "")) for k in self.PARAS))
+        self.para_chips.changed.connect(lambda *_: self._sync_state())
+        meta.body().addWidget(self.para_chips)
         lay.addWidget(meta)
 
         text_card = Card("正文")
@@ -1041,7 +1038,7 @@ class AddChapterDialog(QDialog):
 
     # -- 状态 ------------------------------------------------------------
     def _para_mode(self) -> str:
-        return next((k for k, b in self.para_btns.items() if b.isChecked()), "auto")
+        return self.para_chips.value() or "auto"
 
     def _target(self) -> str:
         """把「选中条目之后」换算成 parse_target 能识别的序号"""

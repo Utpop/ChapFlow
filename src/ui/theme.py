@@ -153,24 +153,27 @@ QLabel#BannerError {{
     border-radius: 8px;
     padding: 8px 10px;
 }}
-/* 平铺单选标签（替代下拉框）：未选浅底描边，选中实心强调色 */
-QPushButton#Chip {{
-    min-height: 30px;
-    padding: 0 14px;
+/* 分段控件（替代单选圈与药丸标签）：
+   一条浅灰轨道包住所有选项，选中的那块浮起为白底 + 细边框 + 轻阴影。
+   强调色留给页面主操作按钮，选项本身不再抢视线 —— 三个药丸各自实心强调色
+   会同时出现三团深绿，盖过卡片标题本身的层级。 */
+QPushButton#SegItem {{
+    min-height: 28px;
+    padding: 0 16px;
     color: {C['text_secondary']};
-    background: {C['surface_subtle']};
-    border: 1px solid {C['border']};
-    border-radius: 15px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: {M['btn_radius']}px;
     font-weight: 500;
 }}
-QPushButton#Chip:hover {{ background: {C['hover']}; color: {C['text_primary']}; }}
-QPushButton#Chip:checked {{
-    color: #FFFFFF;
-    background: {C['accent']};
-    border: 1px solid {C['accent']};
+QPushButton#SegItem:hover {{ color: {C['text_primary']}; background: {C['hover']}; }}
+QPushButton#SegItem:checked {{
+    color: {C['text_primary']};
+    background: {C['surface']};
+    border: 1px solid {C['border']};
     font-weight: 600;
 }}
-QPushButton#Chip:checked:hover {{ background: {C['accent_hover']}; border-color: {C['accent_hover']}; }}
+QPushButton#SegItem:disabled {{ color: {C['disabled']}; background: transparent; }}
 /* 编号对话框里的「章节名可规范」提示条 */
 QFrame#TidyBox {{
     background: {C['warning_soft']};

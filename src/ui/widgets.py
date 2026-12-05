@@ -572,10 +572,15 @@ class FlowLayout(QLayout):
 
 
 class ChoiceChips(QWidget):
-    """平铺单选标签：选项全部可见、点一下就选中，窄的时候自动换行。
+    """分段控件：一条轨道包住所有选项，选中的那块浮起为白底。
 
-    用于替代下拉框：下拉需展开后才知可选内容，此处可一次查看全部选项；
-    选中态以强调色实心填充，与未选中项区分明确。
+    为什么不用 QRadioButton：单选圈的可点区域只有文字那么宽，三个选项横排时
+    眼睛要来回找那个小圆点。
+    为什么也不用「实心强调色药丸」：三个选项各自是一块深绿时会同时出现三团
+    高饱和色块，比卡片标题更抢眼，把层级搞反了。分段控件的轨道是一整块，
+    选中项靠「浮起」（白底 + 细边框）区分，强调色留给页面主操作。
+
+    窄窗口下自动换行，轨道会变成两行 —— 所以仍走 FlowLayout。
     """
 
     changed = Signal(str)
@@ -587,16 +592,22 @@ class ChoiceChips(QWidget):
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
         self._vertical = bool(vertical)
+
+        # 轨道直接由本控件自己画（paintEvent），不再套一层 QFrame：
+        # QFrame 的 sizeHint 来自内层 FlowLayout 的「单个条目最宽值」，
+        # 不是「所有条目之和」，套一层会让轨道被算窄，三个选项被迫换成两行。
+        self.setObjectName("SegTrack")
+        self._pad = 3
         if self._vertical:      # 一列排布：每个选项各占一行
             flow = QVBoxLayout(self)
-            flow.setContentsMargins(0, 0, 0, 0)
-            flow.setSpacing(8)
+            flow.setContentsMargins(self._pad, self._pad, self._pad, self._pad)
+            flow.setSpacing(3)
             flow.setAlignment(Qt.AlignLeft)
         else:
-            flow = FlowLayout(self, 0, 8, 8)
+            flow = FlowLayout(self, self._pad, 3, 3)
         for label, val in options:
             b = QPushButton(label)
-            b.setObjectName("Chip")
+            b.setObjectName("SegItem")
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _checked=False, v=val: self._pick(v))
@@ -609,10 +620,11 @@ class ChoiceChips(QWidget):
                 flow.addWidget(b)                      # 横向：流式换行
         if tip:
             self.setToolTip(tip)
-        # 让父布局按“当前宽度下的高度”来分配：窄的时候才会真的换行
-        policy = self.sizePolicy()
+        # 让父布局按“当前宽度下的高度”来分配：窄的时候才会真的换行。
+        # 横向用 Maximum：轨道只包住选项，不要被拉到整行宽 ——
+        # 拉满之后右侧会留一大片空白，看起来像「这里本来还有内容」。
+        policy = QSizePolicy(QSizePolicy.Maximum, QSizePolicy.Minimum)
         policy.setHeightForWidth(True)
-        policy.setVerticalPolicy(QSizePolicy.Minimum)
         self.setSizePolicy(policy)
         first = value if value in self._buttons else next(iter(self._buttons), None)
         if first is not None:
@@ -630,16 +642,28 @@ class ChoiceChips(QWidget):
         return [b.text() for b in self._buttons.values()]
 
     def sizeHint(self):                 # noqa: N802 - Qt 接口
-        # 一行 chip 的高度；宽度取「所有 chip 排成一行」的总宽，
-        # 这样父级知道地方够就一行放完，窄了由 heightForWidth 换成两行。
+        # 一行选项的高度（含轨道上下内边距）；宽度取「所有选项排成一行」的总宽 +
+        # 轨道左右内边距，这样父级知道地方够就一行放完，窄了才自动换成两行。
         if self._vertical:
             return super().sizeHint()
         widest = tallest = 0
         for b in self._buttons.values():
             hint = b.sizeHint()
-            widest += hint.width() + 8
+            widest += hint.width() + 3
             tallest = max(tallest, hint.height())
-        return QSize(max(0, widest - 8), tallest)
+        pad = self._pad * 2
+        return QSize(max(0, widest - 3) + pad, tallest + pad)
+
+    def paintEvent(self, event):        # noqa: N802 - Qt 接口
+        """画出分段控件的轨道：圆角浅灰底 + 一圈细边框。"""
+        from PySide6.QtGui import QPainter, QPen
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = self.rect().adjusted(0, 0, -1, -1)
+        radius = self.property("trackRadius") or 7
+        painter.setPen(QPen(QColor(COLORS["border"]), 1))
+        painter.setBrush(QColor(COLORS["surface_subtle"]))
+        painter.drawRoundedRect(rect, radius, radius)
 
     def _pick(self, value) -> None:
         self.setValue(value)
@@ -917,29 +941,21 @@ class SplitRulePanel(QWidget):
         def gap(px: int) -> None:
             v.addSpacing(px)
 
-        # ---- 三种切法：平铺单选标签 ----
+        # ---- 第一行：切法选择 + 参数（同一个视觉组）----
         #
-        # 用 ChoiceChips 而不是 QRadioButton：单选圆点的可点区域只有文字那么宽，
-        # 三个选项横排时眼睛要来回找那个小圆点。实心标签是「整块可点」，
-        # 选中态用强调色填充，一眼就能看出当前选的是哪个。
+        # 参数原来单独占一行，离它所修饰的选项隔了一整行，看不出从属关系。
+        # 现在「每章约 [4000 字]」直接排在同一行的分段控件右侧，
+        # 只在选「按字数均分」时出现 —— 出现位置就在被修饰的选项旁边。
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(12)
         self.chips = ChoiceChips(
             [("智能识别", "smart"), ("按字数均分", "size"), ("整段不切分", "none")],
             "smart",
             tip="智能识别：自动判断这本书的标题写法，并用结构自洽性验证")
         self.chips.changed.connect(self._on_chip_changed)
-        v.addWidget(self.chips)
-        gap(8)
+        top.addWidget(self.chips, 0, Qt.AlignLeft)
 
-        # 说明行：一行字说清「当前选中的方式会做什么」，代替原来散落的 tooltip
-        self.mode_hint = QLabel()
-        self.mode_hint.setObjectName("FieldLabel")
-        self.mode_hint.setWordWrap(True)
-        # 说明行只占自己那一行的高度：父布局有多余空间时不要分给它，
-        # 否则 QLabel（Preferred）会把余量吃掉，看起来像行间凭空多出一段空白。
-        self.mode_hint.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        v.addWidget(self.mode_hint)
-
-        # ---- 字数输入：只在「按字数均分」时才出现，不常驻占位 ----
         self.size_row = QWidget()
         sr = QHBoxLayout(self.size_row)
         sr.setContentsMargins(0, 0, 0, 0)
@@ -950,11 +966,24 @@ class SplitRulePanel(QWidget):
         self.size_spin.setSingleStep(500)
         self.size_spin.setValue(4000)
         self.size_spin.setSuffix(" 字")
-        self.size_spin.setFixedWidth(110)
+        self.size_spin.setFixedWidth(104)
+        self.size_spin.setToolTip("按字数均分时每章的目标字数")
         sr.addWidget(self.size_spin)
-        sr.addStretch(1)
         self.size_row.setVisible(False)
-        v.addWidget(self.size_row)
+        top.addWidget(self.size_row, 0, Qt.AlignVCenter)
+        top.addStretch(1)
+        v.addLayout(top)
+        gap(8)
+
+        # 说明行：一句话说清「当前选中的方式会做什么」。
+        self.mode_hint = QLabel()
+        self.mode_hint.setObjectName("FieldLabel")
+        self.mode_hint.setWordWrap(True)
+        self.mode_hint.setContentsMargins(1, 0, 0, 0)
+        # 说明行只占自己那一行的高度：父布局有多余空间时不要分给它，
+        # 否则 QLabel（Preferred）会把余量吃掉，看起来像行间凭空多出一段空白。
+        self.mode_hint.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        v.addWidget(self.mode_hint)
         gap(14)
 
         # ---- 细线：把「主选择」与「附加开关」分开 ----
@@ -1118,7 +1147,7 @@ class SplitRulePanel(QWidget):
         mode = self._mode()
         base = self.chips.value() or "smart"
         self.mode_hint.setText(self.MODE_HINTS.get(base, ""))
-        # 字数输入只在「按字数均分」时出现，不常驻占版面
+        # 字数输入只在「按字数均分」时出现，紧挨着它修饰的那个选项
         self.size_row.setVisible(base == "size")
         self.adv_toggle.setVisible(base in ("smart", "regex"))
         # 按字数 / 整段是显式指定的切法，LLM 不参与
