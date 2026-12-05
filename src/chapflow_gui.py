@@ -14,15 +14,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtGui import QFont  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from ui import icons  # noqa: E402
 from ui.fonts import apply_app_font  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
 from ui.theme import build_qss  # noqa: E402
-from ui.tokens import FONTS  # noqa: E402
 
 
 APP_USER_MODEL_ID = "ChapFlow.Desktop.1"
@@ -44,7 +41,6 @@ def _selftest() -> int:
 
     供打包后验证 exe 用，正常启动不会走到这里。退出码 0 表示通过。
     """
-    import tempfile
     from ui.paths import assets_dir, icon_dir
     from PySide6.QtWidgets import QApplication
 

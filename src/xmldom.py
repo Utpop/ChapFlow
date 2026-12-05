@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 # 1. 轻量 XML DOM（保留注释、DOCTYPE、处理指令与原始空白，回写时最大限度保真）
 # =========================================================================

@@ -13,8 +13,9 @@ from __future__ import annotations
 import posixpath
 import re
 from typing import List, Optional
+from urllib.parse import unquote
 
-from PySide6.QtCore import QByteArray, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QByteArray, Qt, QUrl, Signal
 from PySide6.QtGui import (QFont, QFontMetricsF, QImage, QKeySequence, QTextCursor,
                            QTextDocument)
 from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel,
@@ -164,6 +165,12 @@ class EpubView(QTextBrowser):
                 return None
             data = self._read(path)
             if data is None:
+                # 兼容「把 ZIP 条目名原样写进 href」的书（`a%20b.png` 的条目名
+                # 里真的有百分号）：再按字面名试一次，与引擎的 resolve_entry 同策略
+                raw = url.path(QUrl.FullyEncoded).lstrip("/")
+                if raw and raw != path:
+                    data = self._read(posixpath.normpath(raw))
+            if data is None:
                 return None
             img = QImage()
             if img.loadFromData(QByteArray(data)) and not img.isNull():
@@ -173,9 +180,17 @@ class EpubView(QTextBrowser):
 
     @staticmethod
     def _zip_path(url: QUrl) -> str:
+        """QUrl → 包内条目名。
+
+        必须用 FullyEncoded 再手工解码一次：QUrl.path() 返回的是**已解码**的
+        文本（`a%20b.xhtml` → `a b.xhtml`），而 ZIP 条目名里存的是字面
+        `a%20b.xhtml`，直接用 path() 去查表必然查不到，含 % 或空格的文件
+        在阅读器里会变成空白图。
+        """
         if url.scheme() not in ("epub", ""):
             return ""
-        path = url.path().lstrip("/")
+        raw = url.path(QUrl.FullyEncoded).lstrip("/")
+        path = unquote(raw)
         return posixpath.normpath(path) if path else ""
 
     def _read(self, path: str) -> Optional[bytes]:

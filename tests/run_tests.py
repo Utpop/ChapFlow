@@ -428,7 +428,7 @@ def test_counts_cache(tmp):
     s = E.Session(os.path.join(FIX, "book3.epub"))
     c1 = s.counts()
     eq((c1["groups"], c1["docs"], c1["total"]), (1, 4, 5), "首次统计正确")
-    check(s.counts() is c1, "连续取用命中缓存（同一对象）")
+    eq(s.counts(), c1, "连续取用结果一致（统计不再缓存，永远按当前目录算）")
     s.rename("1", "改个名")
     eq(s.counts()["total"], 5, "改名不影响统计")
     s.add_group("新卷", "end")
@@ -2166,6 +2166,334 @@ def test_atomic_replace_retry(tmp):
     check(not os.path.exists(tmp_path2), "全失败后清理 .tmp，不残留")
 
 
+def test_href_roundtrip(tmp):
+    print("[41] href 与 ZIP 条目名必须可逆（百分号 / 井号 / 空格）")
+    # 这条是 2026-12-05 那次「校验报告反复出现同样两条警告」的回归测试：
+    # 修复器在解码后的路径空间里做判断，落盘却照抄条目名，于是每轮都在
+    # 「删条目 → 补条目」之间循环。断言修一次就必须清零，且导出不撤销修复。
+
+    def build(name, entries, hrefs=None):
+        """entries: 包内真实条目名；hrefs: 与之一一对应的 href（缺省照抄条目名）"""
+        if hrefs is None:
+            hrefs = list(entries)
+        path = os.path.join(tmp, name + ".epub")
+        container = (b'<?xml version="1.0" encoding="UTF-8"?><container version="1.0" '
+                     b'xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+                     b'<rootfile full-path="OEBPS/content.opf" '
+                     b'media-type="application/oebps-package+xml"/></rootfiles></container>')
+        items = "".join('<item id="i%d" href="%s" media-type="image/jpeg"/>' % (k, h)
+                        for k, h in enumerate(hrefs))
+        opf = ('<?xml version="1.0" encoding="UTF-8"?>'
+               '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+               '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+               '<dc:identifier id="uid">urn:uuid:11111111-2222-3333-4444-555555555555</dc:identifier>'
+               '<dc:title>t</dc:title><dc:language>zh</dc:language>'
+               '<meta property="dcterms:modified">2026-12-05T10:00:00Z</meta></metadata><manifest>'
+               '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+               '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
+               '<item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>' + items +
+               '</manifest><spine toc="ncx"><itemref idref="ch1"/></spine></package>')
+        nav = ('<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" '
+               'xmlns:epub="http://www.idpf.org/2007/ops"><head><title>t</title></head><body>'
+               '<nav epub:type="toc"><ol><li><a href="Text/ch1.xhtml">c1</a></li></ol></nav>'
+               '</body></html>')
+        ncx = ('<?xml version="1.0" encoding="UTF-8"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" '
+               'version="2005-1"><head><meta name="dtb:uid" content="x"/></head><docTitle><text>t</text>'
+               '</docTitle><navMap><navPoint id="p1" playOrder="1"><navLabel><text>c1</text></navLabel>'
+               '<content src="Text/ch1.xhtml"/></navPoint></navMap></ncx>')
+        ch = ('<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml">'
+              '<head><title>c1</title></head><body><p>hi</p></body></html>')
+        if os.path.exists(path):
+            os.remove(path)
+        with zipfile.ZipFile(path, "w") as z:
+            zi = zipfile.ZipInfo("mimetype")
+            zi.compress_type = zipfile.ZIP_STORED
+            z.writestr(zi, "application/epub+zip")
+            z.writestr("META-INF/container.xml", container)
+            z.writestr("OEBPS/content.opf", opf.encode("utf-8"))
+            z.writestr("OEBPS/nav.xhtml", nav.encode("utf-8"))
+            z.writestr("OEBPS/toc.ncx", ncx.encode("utf-8"))
+            z.writestr("OEBPS/Text/ch1.xhtml", ch.encode("utf-8"))
+            for h in entries:
+                z.writestr("OEBPS/" + h, b"\xff\xd8\xff\xd9")
+        return path
+
+    # 0) 双射不变量：条目名 → href → 条目名
+    for name in ("OEBPS/33%28004%29.jpg", "OEBPS/a#1.jpg", "OEBPS/a b.jpg",
+                 "OEBPS/Text/第 一 章.xhtml", "OEBPS/100%.png"):
+        eq(E.resolve_entry("", E.href_for(name), {name}), (name, ""),
+           "href 与条目名可逆：%s" % name)
+
+    # 1a) href 照抄条目名（含字面 %）：编辑器必须能打开它，但自检必须**如实**
+    #     报「按 URL 语义找不到」（EPUBCheck 判 RSC-001），且一键修复能修好。
+    #     以前这里断言「零告警」——那等于让自检用容错解析判合规，结果就是
+    #     内部 0 错误、EPUBCheck 报错，用户拿着「通过」的报告导出了坏书。
+    literal = build("literal", ["33%28004%29.jpg"])
+    sl = E.Session(literal)
+    eq([n.file for n in sl.toc], ["OEBPS/Text/ch1.xhtml"], "目录条目照常解析（只有那张图片的 href 不合规）")
+    # 严格解析必须判它不合规（EPUBCheck 判 RSC-001）
+    eq(E.resolve_strict("OEBPS", "33%28004%29.jpg"), ("OEBPS/33(004).jpg", ""),
+       "严格解析按 URL 语义解码（得到 33(004).jpg，包内没有）")
+    # 但导出会先把 href 规范成合法 URL，写出去的文件是合规的，并如实告知用户
+    rep_l = sl.export(os.devnull, dry_run=True)
+    texts = [i["text"] for i in rep_l["issues"] if i["level"] != "ok"]
+    eq([i["text"] for i in rep_l["issues"] if i["level"] == "error"], [],
+       "导出时已把 href 规范化，自检零 error（%s）" % texts)
+    check(any("规范成合法 URL" in t for t in texts),
+          "并在报告里如实说明改写了几个 href：%s" % texts)
+    check(not any("未登记" in t for t in texts),
+          "不再误报「未登记到 manifest」：%s" % texts)
+    sl.book.close()
+
+    # 1b) 截图同款：href 里是「%28 写多了一个 0」的错拼，解码后才和真条目撞车
+    shot = build("shot", ["OEBPS/33(0004).jpg", "OEBPS/33%28004%29.jpg"],
+                 ["OEBPS/33(0004).jpg", "OEBPS/33%280004%29.jpg"])
+    s = E.Session(shot)
+    before = s.export(os.devnull, dry_run=True)
+    warns = [i["text"] for i in before["issues"] if i["level"] == "warn"]
+    check(any("被重复登记" in t for t in warns), "复现「文件被重复登记」警告（%s）" % warns[:2])
+    check(any("未登记到 manifest" in t for t in warns), "复现「未登记到 manifest」警告")
+    logs = s.repair()
+    eq(s.repair_plan(), [], "修一次就清零，不再反复出现（%s）" % logs)
+    out = os.path.join(tmp, "shot-out.epub")
+    rep = s.export(out)
+    eq(rep["pruned_manifest"], 0, "导出不得撤销修复新增的条目")
+    eq([i["text"] for i in rep["issues"] if i["level"] != "ok"], [], "修复后导出零告警")
+    files, _ = read_zip(out)
+    opf = text_of(files, "OEBPS/content.opf")
+    check("33%2528004%2529.jpg" in opf, "字面百分号按 URL 规则编码成 %25")
+    check("OEBPS/OEBPS/33%28004%29.jpg" in files, "原始条目一个都没丢")
+    s.book.close()
+
+    # 2) 幂等：再修三次不应有任何动作
+    s2 = E.Session(out)
+    for _ in range(3):
+        eq(s2.repair(), [], "重复修复必须无操作")
+    s2.book.close()
+
+    # 3) 裸空格 / 井号：href 必须规范化，文件名不动
+    for name, expect in (("a b.jpg", "a%20b.jpg"), ("a#1.jpg", "a%231.jpg")):
+        p = build("one", [name])
+        s3 = E.Session(p)
+        s3.repair()
+        o = os.path.join(tmp, "one-out.epub")
+        rep3 = s3.export(o)
+        f3, _ = read_zip(o)
+        opf3 = text_of(f3, "OEBPS/content.opf")
+        check('href="%s"' % expect in opf3, "%s 的 href 规范成 %s" % (name, expect))
+        check("OEBPS/" + name in f3, "%s 的文件名没有被改动" % name)
+        eq([i["text"] for i in rep3["issues"] if i["level"] == "error"], [],
+           "%s 修复后无 error" % name)
+        s3.book.close()
+
+    # 4) 两个拼写在 URL 语义下指向同一文件：合并后包内两个真实文件都必须还在
+    diff = build("diff", ["a b.jpg", "a%20b.jpg"])
+    s4 = E.Session(diff)
+    s4.repair()
+    eq(s4.repair_plan(), [], "两个拼写的书也能修到清零")
+    o4 = os.path.join(tmp, "diff-out.epub")
+    rep4 = s4.export(o4)
+    f4, _ = read_zip(o4)
+    check("OEBPS/a b.jpg" in f4 and "OEBPS/a%20b.jpg" in f4,
+          "两个真实文件都还在包里（%s）" % sorted(n for n in f4 if n.endswith(".jpg")))
+    eq([i["text"] for i in rep4["issues"] if i["level"] != "ok"], [], "修复后导出零告警")
+    s4.book.close()
+
+
+def test_review_fixes_3(tmp):
+    """[42] 2026-12-05 全量审查修复回归
+
+    覆盖审查报告里的 H1/H2/M1/M2/M3/M4/M5 与 L2/L3/L4：
+    nav/NCX 与 manifest 用同一套 href 解析、合规判定用严格解析、
+    landmarks 不被误删、counts 缓存跟得上嵌套变化、媒体类型表统一、
+    已压缩资源不重压缩、并发保存不再抢文件、repair 不做无谓扫描。
+    """
+    print("[42] 全量审查修复回归（nav 解析 / 严格合规 / landmarks / 缓存 / 压缩）")
+
+    def build(name, entries, hrefs=None, manifest=None, nav=None, extra_files=None):
+        path = os.path.join(tmp, name + ".epub")
+        container = (b'<?xml version="1.0" encoding="UTF-8"?><container version="1.0" '
+                     b'xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+                     b'<rootfile full-path="OEBPS/content.opf" '
+                     b'media-type="application/oebps-package+xml"/></rootfiles></container>')
+        if hrefs is None:
+            hrefs = list(entries)
+        items = "".join('<item id="i%d" href="%s" media-type="image/jpeg"/>' % (k, h)
+                        for k, h in enumerate(hrefs))
+        opf = ('<?xml version="1.0" encoding="UTF-8"?>'
+               '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+               '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+               '<dc:identifier id="uid">urn:uuid:11111111-2222-3333-4444-555555555555</dc:identifier>'
+               '<dc:title>t</dc:title><dc:language>zh</dc:language>'
+               '<meta property="dcterms:modified">2026-12-05T10:00:00Z</meta></metadata><manifest>'
+               '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+               '<item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>'
+               + (manifest or "") + items +
+               '</manifest><spine><itemref idref="ch1"/></spine></package>')
+        if nav is None:
+            nav = ('<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" '
+                   'xmlns:epub="http://www.idpf.org/2007/ops"><head><title>t</title></head><body>'
+                   '<nav epub:type="toc"><ol><li><a href="Text/ch1.xhtml">c1</a></li></ol></nav>'
+                   '</body></html>')
+        ch = ('<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml">'
+              '<head><title>c1</title></head><body><p>hi</p></body></html>')
+        if os.path.exists(path):
+            os.remove(path)
+        with zipfile.ZipFile(path, "w") as z:
+            zi = zipfile.ZipInfo("mimetype")
+            zi.compress_type = zipfile.ZIP_STORED
+            z.writestr(zi, "application/epub+zip")
+            z.writestr("META-INF/container.xml", container)
+            z.writestr("OEBPS/content.opf", opf.encode("utf-8"))
+            z.writestr("OEBPS/nav.xhtml", nav.encode("utf-8"))
+            z.writestr("OEBPS/Text/ch1.xhtml", ch.encode("utf-8"))
+            for h in entries:
+                z.writestr("OEBPS/" + h, b"\xff\xd8\xff\xd9")
+            for n, data in (extra_files or {}).items():
+                z.writestr(n, data)
+        return path
+
+    # 1) H1：nav 里「照抄条目名」的 href 必须与 manifest 一样解析成功，
+    #    修复器不得据此删掉目录条目
+    shot_nav = ('<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" '
+                'xmlns:epub="http://www.idpf.org/2007/ops"><head><title>t</title></head><body>'
+                '<nav epub:type="toc"><ol><li><a href="Text/a%2520b.xhtml">c2</a></li></ol></nav>'
+                '</body></html>')
+    p = build("navpct", ["Text/a%20b.xhtml"], hrefs=["Text/a%2520b.xhtml"], nav=shot_nav)
+    s = E.Session(p)
+    eq([n.file for n in s.toc], ["OEBPS/Text/a%20b.xhtml"],
+       "nav 侧按同一套规则解析出真实条目名")
+    eq(s.repair_plan(), [], "href 写法正确时不产生任何修复项（%s）" % s.repair_plan())
+    logs = s.repair()
+    eq([n.file for n in s.toc], ["OEBPS/Text/a%20b.xhtml"],
+       "repair 不得删掉 nav 解析正确的目录条目（%s）" % logs)
+    s.book.close()
+
+    # 2) H1 安全网：即使真的全指向缺失文件，也不能把目录删空
+    dead_nav = shot_nav.replace("Text/a%2520b.xhtml", "Text/gone.xhtml")
+    p2 = build("alldead", ["Text/a%20b.xhtml"], hrefs=["Text/a%20b.xhtml"], nav=dead_nav)
+    s2 = E.Session(p2)
+    logs2 = s2.repair()
+    check(len(s2.toc) > 0, "修复器绝不把目录删空（%s）" % logs2)
+    check(any("放弃目录层改动" in t for t in logs2),
+          "删空时给出明确警告而不是静默清空（%s）" % logs2)
+    s2.book.close()
+
+    # 3) H2：合规判定用严格解析（不回退），导出时自动规范化并告知
+    eq(E.resolve_strict("", "a%20b.jpg"), ("a b.jpg", ""),
+       "严格解析解码一次、不回退字面名")
+    eq(E.resolve_entry("", "a%20b.jpg", {"a%20b.jpg"}), ("a%20b.jpg", ""),
+       "容错解析（编辑器打开别人的书用）仍能认出字面条目名")
+    p3 = build("strict", ["a%20b.jpg"], hrefs=["a%20b.jpg"])
+    s3 = E.Session(p3)
+    rep3 = s3.export(os.devnull, dry_run=True)
+    eq([i["text"] for i in rep3["issues"] if i["level"] == "error"], [],
+       "导出产物零 error（href 已被规范化）")
+    check(any("规范成合法 URL" in i["text"] for i in rep3["issues"]),
+          "报告里说明改写了 href（%s）" % [i["text"] for i in rep3["issues"]])
+    s3.book.close()
+
+    # 4) M1：landmarks 指向「在 spine 但不在 TOC」的合法页面，导出后不得被删
+    lm_nav = ('<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" '
+              'xmlns:epub="http://www.idpf.org/2007/ops"><head><title>t</title></head><body>'
+              '<nav epub:type="toc"><ol><li><a href="Text/ch1.xhtml">c1</a></li></ol></nav>'
+              '<nav epub:type="landmarks"><ol>'
+              '<li><a epub:type="cover" href="Text/cover.xhtml">封面</a></li></ol></nav>'
+              '</body></html>')
+    p4 = build("lm", [], manifest='<item id="cover" href="Text/cover.xhtml" '
+               'media-type="application/xhtml+xml"/>', nav=lm_nav,
+               extra_files={"OEBPS/Text/cover.xhtml": (
+                   '<?xml version="1.0" encoding="UTF-8"?><html '
+                   'xmlns="http://www.w3.org/1999/xhtml"><head><title>cover</title>'
+                   '</head><body><p>cover</p></body></html>').encode("utf-8")})
+    s4 = E.Session(p4)
+    out4 = os.path.join(tmp, "lm-out.epub")
+    s4.export(out4)
+    f4, _ = read_zip(out4)
+    check("cover.xhtml" in text_of(f4, "OEBPS/nav.xhtml"),
+          "landmarks 里的封面页链接保留（不被当死链删）")
+    s4.book.close()
+
+    # 5) M2：counts 缓存必须跟得上嵌套结构变化
+    p5 = build("cnt", [])
+    s5 = E.Session(p5)
+    s5.toc = [E.Node("group", "G")]
+    s5.toc[0].children = [E.Node("doc", "d", "OEBPS/Text/ch1.xhtml")]
+    s5.invalidate_counts()
+    c1 = dict(s5.counts())
+    s5.toc[0].children[0].children = [E.Node("doc", "深一层", "OEBPS/Text/ch1.xhtml")]
+    s5.touch_structure()
+    c2 = dict(s5.counts())
+    eq((c1["groups"], c1["docs"]), (1, 1), "初始统计")
+    eq((c2["groups"], c2["docs"]), (2, 1), "嵌套变化后统计立即更新（groups 1→2）")
+    s5.book.close()
+
+    # 6) M3：媒体类型表统一，.avif/.bmp/.m4a 能补登记
+    p6 = build("media", [], extra_files={
+        "OEBPS/Images/pic.avif": b"\x00\x00\x00\x1cftypavif" + b"0" * 20,
+        "OEBPS/Images/pic.bmp": b"BM" + b"0" * 20,
+        "OEBPS/Images/song.m4a": b"\x00\x00\x00\x1cftypM4A " + b"0" * 20,
+    })
+    s6 = E.Session(p6)
+    logs6 = s6.repair()
+    opf6 = s6.book.opf_text
+    check("pic.avif" in opf6 and "pic.bmp" in opf6 and "song.m4a" in opf6,
+          "avif/bmp/m4a 都被补登记（%s）" % logs6)
+    check(not any("无法识别" in t for t in logs6), "不再误报「类型无法识别」")
+    s6.book.close()
+
+    # 7) M4：已压缩资源用 STORE，其余沿用源条目压缩方式
+    p7 = build("cmp", [], extra_files={"OEBPS/Images/x.jpg": b"\xff\xd8\xff" + bytes(4096)})
+    s7 = E.Session(p7)
+    out7 = os.path.join(tmp, "cmp-out.epub")
+    s7.export(out7)
+    with zipfile.ZipFile(out7) as z:
+        check(z.getinfo("OEBPS/Images/x.jpg").compress_type == zipfile.ZIP_STORED,
+              "JPEG 用 STORE（不再白烧 CPU 重压缩）")
+        # 非媒体条目沿用源条目的压缩方式（这本书源里是 STORE，导出也是 STORE）：
+        # 好处是「没改过的书导出后体积不变」，不会因为工具换了就整本重压一遍。
+        with zipfile.ZipFile(p7) as src_z:
+            src_type = src_z.getinfo("OEBPS/Text/ch1.xhtml").compress_type
+        check(z.getinfo("OEBPS/Text/ch1.xhtml").compress_type == src_type,
+              "非媒体条目沿用源条目的压缩方式（%d）" % src_type)
+    s7.book.close()
+
+    # 8) L2：repair 在无实际动作时既不置脏也不占撤销步
+    p8 = build("noop", [])
+    s8 = E.Session(p8)
+    depth0, dirty0 = s8.undo_depth, s8.dirty
+    eq(s8.repair(), [], "没有可修项时不产生日志")
+    eq((s8.undo_depth, s8.dirty), (depth0, dirty0), "不占撤销步、不置脏")
+    s8.book.close()
+
+    # 9) M5：覆盖保存期间并发读同一本书不应失败
+    import threading as _th
+    p9 = build("conc", [])
+    s9 = E.Session(p9)
+    errs9 = []
+    stop9 = _th.Event()
+
+    def _reader():
+        while not stop9.is_set():
+            try:
+                s9.book.read("OEBPS/Text/ch1.xhtml")
+            except Exception as exc:      # noqa: BLE001 - 记下即可
+                errs9.append("%s: %s" % (type(exc).__name__, exc))
+                return
+
+    th = _th.Thread(target=_reader, daemon=True)
+    th.start()
+    try:
+        for _ in range(3):
+            s9.export(p9, touch_modified=False)
+    except Exception as exc:              # noqa: BLE001
+        errs9.append("export: %s" % exc)
+    stop9.set()
+    th.join(timeout=2)
+    eq(errs9, [], "并发读 + 覆盖保存不再互相抢文件（%s）" % errs9[:2])
+    s9.book.close()
+
+
 def main():
     if not os.path.isdir(FIX):
         print("请先运行 make_fixtures.py")
@@ -2216,6 +2544,8 @@ def main():
         test_repair_deep(tmp)
         test_review_fixes_2(tmp)
         test_atomic_replace_retry(tmp)
+        test_href_roundtrip(tmp)
+        test_review_fixes_3(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

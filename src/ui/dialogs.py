@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
 
 from . import icons
 from . import jobs
-from .tokens import COLORS, FONTS, METRICS
+from .tokens import COLORS, FONTS
 from .widgets import (Card, ChapterPreviewList, ChoiceChips, CountBlock, CoverView,
                       ElideLabel, PlanRowDelegate, SplitRulePanel, StatRow)
 
@@ -1184,6 +1184,8 @@ class ReportDialog(QDialog):
         fl.setContentsMargins(20, 10, 20, 10)
         fl.setSpacing(10)
         concl = "校验结论：%s" % ("通过（可导出）" if not err else "存在 %d 个错误，建议修复后再导出" % len(err))
+        if getattr(self, "fix_logs", None):
+            concl = "已修复：%s。%s" % ("；".join(self.fix_logs[:3]), concl)
         self.conclusion = QLabel(concl)
         self.conclusion.setStyleSheet(
             "color:%s; font-weight:600;" % (COLORS["accent"] if not err else COLORS["danger"]))
@@ -1212,14 +1214,60 @@ class ReportDialog(QDialog):
         self.accept()
 
     def _do_repair(self) -> None:
+        """就地修复并重新检查，把结果刷回同一个对话框。
+
+        按钮写的是「修复 N 项并重新检查」，以前只置一个标志位就关窗，
+        真正的 repair 由调用方做、且做完不重新校验——用户拿不到「还剩什么」，
+        只能等下一次导出再撞见同一批问题。这里补上闭环。
+        """
         self.repaired = True
-        self.accept()
+        try:
+            logs = self.session.repair()
+        except Exception as exc:                     # 修复失败不能让窗口消失
+            logs = []
+            QMessageBox.warning(self, "修复失败", str(exc))
+        try:
+            rep = self.session.export(os.devnull, dry_run=True)
+        except Exception:
+            rep = self.payload.get("export", {}) if isinstance(self.payload, dict) else {}
+        self.payload = {"export": rep, "path": (self.payload or {}).get("path", "")}
+        self.repair_plan = list(self.session.repair_plan())
+        self.upgrade_plan = {}
+        self.fix_logs = logs
+        self._rebuild()
+        if not self.repair_plan:
+            # 已全部修完：关窗，让调用方接着做后续动作
+            self.accept()
+
+    def _rebuild(self) -> None:
+        """清空并重建内容（修复后原地刷新，不关窗）"""
+        old = self.layout()
+        if old is not None:
+            while old.count():
+                item = old.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.setParent(None)
+                    w.deleteLater()
+            QWidget().setLayout(old)                 # 把旧布局交给临时控件销毁
+        self._build()
 
     def _group(self, name: str, rows: List[dict]) -> QWidget:
         card = Card(name)
         warn = sum(1 for r in rows if r["level"] == "warn")
         err = sum(1 for r in rows if r["level"] == "error")
-        badge = QLabel("%d 项%s" % (len(rows), "警告" if warn and not err else ("错误" if err else "通过")))
+        # 徽章必须报「警告/错误的条数」，不是卡片里的行数：
+        # 3 个通过 + 2 个警告的卡片曾经显示成「5 项警告」，数字对不上会直接
+        # 削弱用户对报告的信任（尤其是修复功能本来就不可靠的时候）。
+        if err:
+            badge_text = "%d 项：%d 错误" % (len(rows), err)
+            if warn:
+                badge_text += " / %d 警告" % warn
+        elif warn:
+            badge_text = "%d 项：%d 警告" % (len(rows), warn)
+        else:
+            badge_text = "%d 项全部通过" % len(rows)
+        badge = QLabel(badge_text)
         badge.setObjectName("Badge")
         card.add_header_widget(badge)
         for r in rows:

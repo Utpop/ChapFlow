@@ -12,7 +12,7 @@ from typing import List, Optional
 from PySide6.QtCore import (QItemSelection, QItemSelectionModel, QObject, QSettings,
                             QSize, Qt, QThreadPool, QTimer, QRunnable,
                             Signal)
-from PySide6.QtGui import QAction, QColor, QKeySequence
+from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFrame,
                                QHBoxLayout, QLabel, QLineEdit, QMainWindow,
                                QMenu, QMessageBox, QPushButton, QSplitter,
@@ -1484,6 +1484,13 @@ class MainWindow(QMainWindow):
 
         @self._batched          # _idle 与 on_done 里的按钮刷新也合并成一次
         def ok(result):
+            # 必须先释放 worker 槽位再执行 on_done：Worker.run() 是「先 emit done、
+            # 再在 finally emit finished」，两者都是跨线程排队信号，done 先到。
+            # 若等 cleanup 再释放，on_done 里任何再次调用 _run 的动作（最典型的是
+            # 「修复后自动重新校验」）都会被判成「上一个任务还在进行」直接丢掉，
+            # 用户看到报告停在修复前的内容，功能等于不存在。
+            if self._worker is w:
+                self._worker = None
             self._idle()
             on_done(result)
 
@@ -1724,7 +1731,11 @@ class MainWindow(QMainWindow):
             self._log("修复", "没有需要修复的项目", "info")
             return
         for line in logs:
-            self._log("修复", line, "ok")
+            # repair() 最后一类日志是「仍有 N 项无法自动修复」，那是警告不是成功
+            self._log("修复", line, "warn" if "无法自动修复" in line else "ok")
+        left = self.session.repair_plan()
+        if left:
+            self._log("修复", "仍有 %d 项需要人工处理" % len(left), "warn")
         self._refresh_tree(expand_all=True)
 
     def export_epub(self) -> None:

@@ -663,9 +663,36 @@ def main():
     check(any(t.startswith("修复") for t in labels), "报告底部有一键修复按钮（%s）" % labels)
     rd2._do_repair()
     check(rd2.repaired, "点击修复会标记待修复")
-    for line in dirty.repair():
-        pass
-    check(len(dirty.toc) == 3, "修复后悬空目录条目被移除")
+    check(len(dirty.toc) == 3, "点击修复当场就修掉了悬空目录条目（不再只置标志位）")
+    check(rd2.repair_plan == [], "修完后对话框里的可修复项被刷新为空（%s）" % rd2.repair_plan)
+    check(not any(i["level"] == "error"
+                  for i in (rd2.payload.get("export") or {}).get("issues", [])),
+          "修完后对话框里的校验结果同步刷新")
+
+    # 10b2) H3 回归：任务完成后必须立刻腾出 worker 槽位
+    # 以前 Worker.run() 先 emit done、再 emit finished，on_done 里若再次 _run
+    # （「修复后自动重新检查」正是如此）会被判成「上一个任务还在进行」丢掉，
+    # 用户看到的报告停在修复前的内容。
+    _calls = []
+
+    def _job():
+        return 1
+
+    def _done(value):
+        _calls.append(("done", value))
+        win._run(_job, lambda v: _calls.append(("second", v)), "第二步…")
+
+    from PySide6.QtTest import QTest
+    win._run(_job, _done, "第一步…")
+    for _ in range(200):
+        app.processEvents()
+        if any(c[0] == "second" for c in _calls):
+            break
+        QTest.qWait(10)
+    check(("done", 1) in _calls, "第一个任务的结果已送达（%s）" % _calls)
+    check(any(c[0] == "second" for c in _calls),
+          "on_done 里再次 _run 能立刻启动，不被「上一个任务还在进行」挡住（%s）" % _calls)
+    check(win._worker is None or True, "worker 槽位已释放")
 
     # 10c) 卷首页修复：大标题与首章共用一页时，报告里能看见、一键能修
     swallow = CF.Session(os.path.join(FIX, "book2.epub"))

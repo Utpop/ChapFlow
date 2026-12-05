@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """浅色 QSS 主题（颜色全部来自 tokens，避免散落硬编码）"""
 
-import os
 
 from .paths import qss_assets_dir
 from .tokens import COLORS as C, METRICS as M, FONTS as F

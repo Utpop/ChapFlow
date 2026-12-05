@@ -649,6 +649,68 @@ class CountBlock(QFrame):
         h.addLayout(col, 1)
 
 
+PREVIEW_TITLE_ROLE = Qt.UserRole + 1
+PREVIEW_META_ROLE = Qt.UserRole + 2
+
+
+class ChapterPreviewDelegate(QStyledItemDelegate):
+    """章节预览行：序号 | 标题 | 备注（章节字数）
+
+    与 PlanRowDelegate 同样只画可见行：几千章也不建任何子控件。
+    列宽只与行宽有关，所以每行的序号列与备注列都严格对齐。
+    """
+
+    ROW_H = 28
+    MARGIN = 8
+    GAP = 10
+    IDX_W = 26
+    META_MIN = 40
+
+    def sizeHint(self, option, index):
+        return QSize(120, self.ROW_H)
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = option.rect.adjusted(0, 1, -2, -1)
+
+        if option.state & QStyle.State_Selected:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(COLORS["accent_soft"]))
+            painter.drawRoundedRect(rect, 6, 6)
+        elif option.state & QStyle.State_MouseOver:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#E3E8EA"))
+            painter.drawRoundedRect(rect, 6, 6)
+
+        title = str(index.data(PREVIEW_TITLE_ROLE) or "")
+        meta = str(index.data(PREVIEW_META_ROLE) or "")
+        idx = index.data(Qt.UserRole)
+        idx = idx if isinstance(idx, int) else -1
+
+        fm = painter.fontMetrics()
+        meta_w = min(120, fm.horizontalAdvance(meta) + 8) if meta else 0
+        left = rect.left() + self.MARGIN
+        idx_rect = QRect(left, rect.top(), self.IDX_W, rect.height())
+        title_x = left + self.IDX_W + self.GAP
+        title_w = max(10, rect.right() - self.MARGIN - meta_w - self.GAP - title_x)
+
+        painter.setFont(option.font)
+        painter.setPen(QColor(COLORS["text_secondary"]))
+        painter.drawText(idx_rect, Qt.AlignLeft | Qt.AlignVCenter,
+                         "%02d" % (idx + 1) if idx >= 0 else "")
+        painter.setPen(QColor(COLORS["text_primary"]))
+        painter.drawText(QRect(title_x, rect.top(), title_w, rect.height()),
+                         Qt.AlignLeft | Qt.AlignVCenter,
+                         fm.elidedText(title, Qt.ElideRight, title_w))
+        if meta:
+            painter.setPen(QColor(COLORS["text_secondary"]))
+            painter.drawText(QRect(rect.right() - self.MARGIN - meta_w, rect.top(),
+                                   meta_w, rect.height()),
+                             Qt.AlignRight | Qt.AlignVCenter, meta)
+        painter.restore()
+
+
 class ChapterPreviewList(QListWidget):
     """章节预览列表：可多选删除识别错的章节。
 
@@ -667,6 +729,7 @@ class ChapterPreviewList(QListWidget):
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._menu)
         self.setToolTip("按住 Ctrl / Shift 可多选，按 Delete 删除识别有误的章节；仅影响本次生成")
+        self.setItemDelegate(ChapterPreviewDelegate(self))
         self._del_shortcut = QShortcut(QKeySequence.Delete, self)
         self._del_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._del_shortcut.activated.connect(self.delete_selected)
@@ -745,6 +808,12 @@ class ChapterPreviewList(QListWidget):
 
     # -- 渲染 ------------------------------------------------------------
     def _rebuild(self) -> None:
+        """整表重建：只存数据，绘制交给委托。
+
+        以前每章建 QWidget + QHBoxLayout + 2~3 个 QLabel：2000 章要 698 ms，
+        且每次删除/恢复都全量重建。改成 item 只带数据 + 委托画可见行，
+        与 NumberingDialog 的 PlanRowDelegate 同一套策略。
+        """
         self.clear()
         skipped = self.skipped()
         for idx, (title, meta) in enumerate(self._titles):
@@ -752,24 +821,15 @@ class ChapterPreviewList(QListWidget):
                 continue
             item = QListWidgetItem()
             item.setData(Qt.UserRole, idx)          # 记住它在整份切分里的原始序号
-            row = QWidget()
-            h = QHBoxLayout(row)
-            h.setContentsMargins(8, 2, 8, 2)
-            h.setSpacing(10)
-            no = QLabel("%02d" % (idx + 1))
-            no.setObjectName("Muted")
-            no.setFixedWidth(26)
-            name = QLabel(title)
-            name.setToolTip(title)
-            h.addWidget(no)
-            h.addWidget(name, 1)
-            if meta:
-                tail = QLabel(meta)
-                tail.setObjectName("Muted")
-                h.addWidget(tail)
-            item.setSizeHint(QSize(120, 28))
+            item.setData(PREVIEW_TITLE_ROLE, title)
+            item.setData(PREVIEW_META_ROLE, meta)
+            item.setToolTip(title)
+            item.setSizeHint(QSize(120, ChapterPreviewDelegate.ROW_H))
+            # 必须逐条 addItem：QListWidget.addItems() 的签名是「字符串列表」，
+            # 传 QListWidgetItem 列表时 PySide6 只做一次失败的转换（控制台打
+            # "Cannot copy-convert … to C++"），结果是行数对、data 全为 None，
+            # 删除时 int(None) 直接 TypeError。
             self.addItem(item)
-            self.setItemWidget(item, row)
 
 
 class SplitRulePanel(QWidget):

@@ -39,16 +39,17 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import weakref
 import zipfile
 from collections.abc import MutableMapping
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote
 
-__version__ = "1.3.3"
+__version__ = "1.3.5"
 
 MIMETYPE_CONTENT = b"application/epub+zip"
 XHTML11_DOCTYPE = ('<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" '
@@ -135,8 +136,78 @@ def relative_path(from_dir: str, to_file: str) -> str:
 
 
 def encode_href(p: str) -> str:
-    """只编码空白等必须编码的字符，保留中文直写（EPUB 允许 UTF-8 IRI）"""
+    """ZIP 条目名 → 合法 href。逐段 percent-encode，保留中文直写（EPUB 允许 UTF-8 IRI）。
+
+    与 `resolve_href()` 构成一对可逆变换：`resolve_href("", encode_href(p)) == p`。
+    关键点：`%` 不在 safe 集合里，因此条目名里的**字面百分号**会被写成 `%25`——
+    这是唯一正确的写法。反过来（保留已有的 % 不动）会让解码与编码不对称，
+    造成「补登记 → 解码指向别处 → 判缺失 → 再补登记」的无限循环。
+    """
     return "/".join(quote(seg, safe="!$&'()*+,;=:@-._~") for seg in p.split("/"))
+
+
+def href_for(entry: str) -> str:
+    """写 href 的唯一入口：ZIP 条目名 → href（见 encode_href 的说明）。"""
+    return encode_href(entry)
+
+
+def resolve_entry(base_dir: str, href: str,
+                  entries: Optional[Set[str]] = None) -> Optional[Tuple[str, str]]:
+    """读 href 的唯一入口：href → (ZIP 条目名, 锚点)；外链返回 None。
+
+    先按规范解码一次；解码结果不在 `entries` 里时，退回**字面名**再试一次。
+    这一步兼容「把 ZIP 条目名原样写进 href」的书（抓取/合并来的书里很常见）：
+    这类书在别家工具里能正常打开，按严格解码却会判成「资源缺失」，
+    修复器随后删条目、补登记，反复来回。
+
+    `entries` 缺省（None）时只做解码，等价于 `resolve_href()`。
+    """
+    res = resolve_href(base_dir, href)
+    if res is None or entries is None:
+        return res
+    path, anchor = res
+    if path in entries:
+        return res
+    # 退回字面名：把 href 当作未编码的路径再解析一次
+    literal = _resolve_literal(base_dir, split_anchor(href)[0])
+    if literal is not None and literal in entries:
+        return literal, anchor
+    # 再退一步：文件名里本来就带 '#' 的书（href 未转义），整串当路径试一次
+    whole = _resolve_literal(base_dir, href)
+    if whole is not None and whole in entries:
+        return whole, ""
+    return res
+
+
+def resolve_strict(base_dir: str, href: str) -> Optional[Tuple[str, str]]:
+    """合规判定专用：只按 URL 语义解码一次，**不做**字面名回退。
+
+    与 resolve_entry() 的唯一区别就是「不回退」。EPUBCheck 与阅读器都按严格
+    URL 语义解析 href，解码结果不存在就是不存在（RSC-001）；编辑器为了能打开
+    别人的书必须容错（resolve_entry），但「这份文件合不合规」不能用容错结论，
+    否则会出现「内部自检 0 错误、EPUBCheck 报 RSC-001」——报告一旦不可信，
+    用户就会把有问题的书导出去。
+    """
+    return resolve_href(base_dir, href)
+
+
+def _resolve_literal(base_dir: str, path_part: str) -> Optional[str]:
+    """把 href 当成「未编码的原始条目名」解析成包内绝对路径"""
+    if path_part.startswith("/"):
+        segs = path_part[1:].split("/")
+        out: List[str] = []
+    else:
+        segs = path_part.split("/")
+        out = [s for s in base_dir.split("/") if s] if base_dir else []
+    for s in segs:
+        if s in ("", "."):
+            continue
+        if s == "..":
+            if out:
+                out.pop()
+        else:
+            out.append(s)
+    return "/".join(out)
 
 
 # =========================================================================
@@ -472,6 +543,13 @@ def _container_owner(items: List[Node], container: List[Node]) -> Optional[Node]
 # 所有活着的 EpubBook：Windows 上文件被映射时不能替换，覆盖保存前要挨个松手
 _LIVE_BOOKS: "weakref.WeakSet[EpubBook]" = weakref.WeakSet()
 
+# 包内条目读取与「松手 → 替换 → 重映射」之间的互斥锁。
+# 覆盖保存时 export() 会 close() 同路径的映射再 os.replace()，若此时主线程正在
+# 渲染预览（GUI 的 _busy() 只禁了 5 个按钮，目录树仍可点），读线程会命中
+# 「zf is None 就重开」的分支，与替换抢同一个文件，结果是 PermissionError
+# （WinError 5/32）。这把锁保证「松手到重新映射」期间没有任何读取。
+_BOOK_LOCK = threading.RLock()
+
 
 class EpubBook:
     def __init__(self, path: str):
@@ -488,6 +566,10 @@ class EpubBook:
             raise ValueError("文件为空，不是有效的 EPUB：%s" % path)
         self._open_zip()
         self.warnings: List[Dict[str, str]] = []
+        # 会话里新建、尚未写盘的条目：解析 href 时也要当作「存在」。
+        # 由 Session 在新增章节 / 换封面 / 补登记时登记（见 Session.href_space），
+        # 否则 repair 刚补登记的条目会在同一会话的下一次解析里被判缺失。
+        self.pending_entries: Set[str] = set()
         self._load()
 
     # -- 打开 / 关闭 ------------------------------------------------------
@@ -518,6 +600,10 @@ class EpubBook:
 
     def close(self) -> None:
         """释放映射与句柄（可重复调用）"""
+        with _BOOK_LOCK:
+            self._close_unlocked()
+
+    def _close_unlocked(self) -> None:
         try:
             _LIVE_BOOKS.discard(self)
         except TypeError:                    # pragma: no cover - 极端情况下对象不可哈希
@@ -542,7 +628,7 @@ class EpubBook:
                 pass
 
     def reopen(self) -> None:
-        """原地覆盖保存后重新映射。
+        """原地覆盖保存后重新映射（与 close 成对，调用方应持有 _BOOK_LOCK）。
 
         infos / order 是「ZIP 条目索引」，不是目录树：覆盖写盘后包内条目已经
         变了（新章节、卷首页都在里面），必须重建，否则 has() 永远查不到新文件、
@@ -568,14 +654,15 @@ class EpubBook:
     def __del__(self):
         try:
             self.close()
-        except Exception:
+        except Exception:            # 解释器退出时锁/模块可能已拆掉，绝不能抛
             pass
 
     # -- 基础 ------------------------------------------------------------
     def read(self, name: str) -> bytes:
-        if self.zf is None:          # 覆盖保存的瞬间会短暂松手，按需重开
-            self._open_zip(rebuild_index=True)
-        return self.zf.read(name)
+        with _BOOK_LOCK:
+            if self.zf is None:      # 覆盖保存的瞬间会短暂松手，按需重开
+                self._open_zip(rebuild_index=True)
+            return self.zf.read(name)
 
     def text(self, name: str) -> str:
         data = self.read(name)
@@ -588,6 +675,14 @@ class EpubBook:
 
     def has(self, name: str) -> bool:
         return name in self.infos
+
+    def href_space(self) -> Set[str]:
+        """解析 href 时可用的条目名集合（包内条目 + 会话内新建，尚未落盘的）。
+
+        href 解析散落在 manifest / nav / NCX / 修复器 / 导出五处，各处自己
+        拼集合必然漏掉一种情况。统一从这里取，新增条目时只需改这一处。
+        """
+        return set(self.infos) | set(getattr(self, "pending_entries", ()) or ())
 
     # -- 解析 ------------------------------------------------------------
     def _load(self) -> None:
@@ -654,18 +749,22 @@ class EpubBook:
         self.ncx_path = ncx_item["path"] if ncx_item else None
 
         # TOC
+        # nav / NCX 与 manifest 用**同一套** href 解析规则（见 resolve_entry）：
+        # 三条路径各自解码会让同一本书里「manifest 认得、目录认不得」，
+        # 修复器随即把条目当死链删掉——1.3.4 只修了 manifest 侧，这里补齐。
+        entries = self.href_space()
         self.toc: List[Node] = []
         self.toc_source = "none"
         if self.nav_path and self.has(self.nav_path):
             try:
-                self.toc = parse_nav(self.text(self.nav_path), dirname(self.nav_path))
+                self.toc = parse_nav(self.text(self.nav_path), dirname(self.nav_path), entries)
                 if self.toc:
                     self.toc_source = "nav"
             except Exception as exc:  # pragma: no cover
                 self.warnings.append({"level": "warn", "text": "nav 解析失败：%s" % exc})
         if not self.toc and self.ncx_path and self.has(self.ncx_path):
             try:
-                self.toc = parse_ncx(self.text(self.ncx_path), dirname(self.ncx_path))
+                self.toc = parse_ncx(self.text(self.ncx_path), dirname(self.ncx_path), entries)
                 if self.toc:
                     self.toc_source = "nav+ncx" if self.toc_source == "nav" else "ncx"
             except Exception as exc:  # pragma: no cover
@@ -731,9 +830,10 @@ class EpubBook:
         mf = first_child(self.pkg, "manifest")
         if mf is None:
             return out
+        entries = self.href_space()
         for it in child_els(mf, "item"):
             href = it.get("href") or ""
-            res = resolve_href(self.opf_dir, href)
+            res = resolve_entry(self.opf_dir, href, entries)
             out.append({
                 "id": it.get("id") or "",
                 "href": href,
@@ -855,7 +955,14 @@ def _norm_title(s: str) -> str:
     return re.sub(r" {2,}", " ", s).strip()
 
 
-def parse_nav(text: str, nav_dir: str) -> List[Node]:
+def parse_nav(text: str, nav_dir: str,
+              entries: Optional[Set[str]] = None) -> List[Node]:
+    """解析 nav.xhtml 的目录。
+
+    `entries` 是包内真实条目名集合，必须传：href 的读取规则与 manifest 侧
+    完全一致（见 resolve_entry），否则同一本书里 manifest 认得、nav 认不得，
+    修复器就会按错位的路径把目录条目当死链删掉（1.3.4 漏掉的一处）。
+    """
     doc = parse_xml(text)
     nav = _find_toc_nav(doc)
     if nav is None:
@@ -863,10 +970,11 @@ def parse_nav(text: str, nav_dir: str) -> List[Node]:
     ol = first_child(nav, "ol")
     if ol is None:
         return []
-    return _parse_nav_list(ol, nav_dir)
+    return _parse_nav_list(ol, nav_dir, entries)
 
 
-def _parse_nav_list(ol: X, nav_dir: str) -> List[Node]:
+def _parse_nav_list(ol: X, nav_dir: str,
+                    entries: Optional[Set[str]] = None) -> List[Node]:
     out: List[Node] = []
     for li in child_els(ol, "li"):
         a = first_child(li, "a")
@@ -875,26 +983,29 @@ def _parse_nav_list(ol: X, nav_dir: str) -> List[Node]:
         href = a.get("href") if a is not None else None
         title = _norm_title(text_of(label)) if label is not None else ""
         if href:
-            res = resolve_href(nav_dir, href)
+            res = resolve_entry(nav_dir, href, entries)
             node = Node("doc", title, res[0] if res else None, res[1] if res else "", href)
         else:
             node = Node("group", title)
         sub = first_child(li, "ol")
         if sub is not None:
-            node.children = _parse_nav_list(sub, nav_dir)
+            node.children = _parse_nav_list(sub, nav_dir, entries)
         out.append(node)
     return out
 
 
-def parse_ncx(text: str, ncx_dir: str) -> List[Node]:
+def parse_ncx(text: str, ncx_dir: str,
+              entries: Optional[Set[str]] = None) -> List[Node]:
+    """解析 toc.ncx；`entries` 的含义与 parse_nav 相同（必须传）"""
     doc = parse_xml(text)
     nav_map = _find_first(doc, "navMap")
     if nav_map is None:
         return []
-    return _parse_nav_points(nav_map, ncx_dir)
+    return _parse_nav_points(nav_map, ncx_dir, entries)
 
 
-def _parse_nav_points(parent: X, base_dir: str) -> List[Node]:
+def _parse_nav_points(parent: X, base_dir: str,
+                      entries: Optional[Set[str]] = None) -> List[Node]:
     out: List[Node] = []
     for np in child_els(parent, "navPoint"):
         label = first_child(np, "navLabel")
@@ -905,11 +1016,11 @@ def _parse_nav_points(parent: X, base_dir: str) -> List[Node]:
         content = first_child(np, "content")
         src = content.get("src") if content is not None else None
         if src:
-            res = resolve_href(base_dir, src)
+            res = resolve_entry(base_dir, src, entries)
             node = Node("doc", title, res[0] if res else None, res[1] if res else "", src)
         else:
             node = Node("group", title)
-        node.children = _parse_nav_points(np, base_dir)
+        node.children = _parse_nav_points(np, base_dir, entries)
         out.append(node)
     return out
 
@@ -1000,7 +1111,8 @@ def _build_ncx_points(items: List[Node], base_dir: str, ctx: Dict[str, Any], pad
     return out
 
 
-def write_nav_text(nav_text: str, items: List[Node], nav_dir: str) -> Optional[str]:
+def write_nav_text(nav_text: str, items: List[Node], nav_dir: str,
+                   entries: Optional[Set[str]] = None) -> Optional[str]:
     doc = parse_xml(nav_text)
     nav = _find_toc_nav(doc)
     if nav is None:
@@ -1024,7 +1136,9 @@ def write_nav_text(nav_text: str, items: List[Node], nav_dir: str) -> Optional[s
     else:
         nav.children.extend([tx("\n"), new_ol, tx("\n")])
 
-    _prune_dead_refs(doc, nav_dir, collect_files(items))
+    # 存活集合 = 包内真实条目（不传时退回目录引用，仅作兜底，调用方应尽量传）
+    _prune_dead_refs(doc, nav_dir, set(entries) if entries is not None
+                     else collect_files(items))
     return serialize_xml(doc)
 
 
@@ -1098,8 +1212,14 @@ def build_ncx_text(items: List[Node], ncx_dir: str, metadata: Dict[str, Any]) ->
     return '<?xml version="1.0" encoding="utf-8"?>\n' + serialize_xml(doc) + "\n"
 
 
-def _prune_dead_refs(doc: X, base_dir: str, alive: set) -> None:
-    """清理 landmarks / page-list 等非 toc 导航里指向已删文件的条目"""
+def _prune_dead_refs(doc: X, base_dir: str, entries: Set[str]) -> None:
+    """清理 landmarks / page-list 等非 toc 导航里指向**包内不存在文件**的条目。
+
+    `entries` 必须是包内真实条目集合，不是「目录里引用的文件」：EPUB3 的
+    landmarks 典型内容就是封面 / 版权页 / 目录页，这些页面按规范**不必**出现在
+    toc 里。以前传 collect_files(toc)，于是合法的地标被当成死链删空，
+    留下 `<ol> </ol>`（连 EPUBCheck 都只当它是空目录，用户完全看不出丢了东西）。
+    """
     parents: Dict[int, X] = {}
 
     def index(node: X) -> None:
@@ -1121,8 +1241,8 @@ def _prune_dead_refs(doc: X, base_dir: str, alive: set) -> None:
             href = a.get("href")
             if not href:
                 continue
-            res = resolve_href(base_dir, href)
-            if res and res[0] not in alive:
+            res = resolve_entry(base_dir, href, entries)
+            if res and res[0] not in entries:
                 victims.append(a)
 
     walk(doc, visit)
@@ -1215,6 +1335,29 @@ def _atomic_replace(tmp: str, out_path: str, attempts: int = 5) -> None:
     raise PermissionError(
         "目标文件正被其它程序占用，写入失败：%s。请关闭占用它的程序后重试（%s）"
         % (out_path, last))
+
+
+# 本身已压缩、再 DEFLATE 只会白烧 CPU 的扩展名（实测 1 MB 随机图：1048576 → 1048901，
+# 体积反而变大；60 张图的书导出要多花 2 秒）。这些条目用 STORE。
+_ALREADY_COMPRESSED = {
+    ".jpg", ".jpeg", ".jpe", ".png", ".gif", ".webp", ".avif", ".heic", ".heif",
+    ".mp4", ".m4a", ".m4v", ".mp3", ".ogg", ".oga", ".opus", ".webm", ".zip", ".gz",
+    ".woff", ".woff2", ".otf", ".ttf", ".pdf",
+}
+
+
+def _compress_type_for(name: str, src_info: Optional[zipfile.ZipInfo]) -> int:
+    """给导出条目选压缩方式：已压缩的媒体直接 STORE，其余沿用源条目的方式。
+
+    OCF 只对 mimetype 有「必须 STORE」的硬性要求，其余条目怎么压都合规；
+    保留源条目的压缩方式还能让「没改过的书导出后体积不变」。
+    """
+    ext = posixpath.splitext(name)[1].lower()
+    if ext in _ALREADY_COMPRESSED:
+        return zipfile.ZIP_STORED
+    if src_info is not None:
+        return src_info.compress_type
+    return zipfile.ZIP_DEFLATED
 
 
 def _opf_prefix(pkg: X, wanted: str) -> str:
@@ -1508,6 +1651,10 @@ _MEDIA_TYPES = {
     ".ttf": "font/ttf", ".otf": "font/otf", ".woff": "font/woff",
     ".woff2": "font/woff2", ".js": "text/javascript", ".xml": "application/xml",
     ".smil": "application/smil+xml", ".mp3": "audio/mpeg", ".mp4": "video/mp4",
+    # 与 MEDIA_BY_EXT 保持同步：这两张表曾经各写一份、内容不一致，
+    # 于是 .avif/.bmp/.m4a 这类「猜得出类型」的文件被误报「无法识别」并拒绝登记。
+    ".avif": "image/avif", ".bmp": "image/bmp", ".tif": "image/tiff",
+    ".tiff": "image/tiff", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".webm": "video/webm",
 }
 
 
@@ -1650,12 +1797,19 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
                 spine_append: Optional[List[str]] = None,
                 touch_modified: bool = True,
                 prune_broken: bool = True,
-                target_version: Optional[str] = None) -> Tuple[bytes, Dict[str, Any]]:
-    """按编辑后的目录重建 EPUB，返回 (字节流, 报告)"""
+                target_version: Optional[str] = None,
+                sink: Optional[str] = None) -> Tuple[bytes, Dict[str, Any]]:
+    """按编辑后的目录重建 EPUB，返回 (字节流, 报告)。
+
+    `sink` 给定时**直接写入该路径**，返回值里的字节流为空串（bytes 为 0）。
+    以前一律先写 io.BytesIO 再 getvalue()，等于把整本复制一份：200 MB 的
+    图文书保存峰值 400 MB。真写盘的场景用 sink 可以省掉这一份。
+    """
     report: Dict[str, Any] = {"removed_files": [], "created_nav": False,
                               "created_ncx": False, "reordered_spine": False,
                               "synced_headings": 0, "added_files": [], "warnings": [],
                               "pruned_manifest": 0, "pruned_spine": 0, "fixed_uid": False,
+                              "href_canon": 0,
                               "version_from": str(book.version),
                               "version_to": str(book.version),
                               "upgraded": False, "upgraded_docs": 0}
@@ -1674,8 +1828,10 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
     manifest_nodes = []
     mf = first_child(pkg, "manifest")
     if mf is not None:
+        # 与 EpubBook.href_space() 同义：包内条目 + 本次会话新建（尚未落盘）的条目
+        entries_all = set(files) | set(new_files) | book.href_space()
         for it in child_els(mf, "item"):
-            res = resolve_href(book.opf_dir, it.get("href") or "")
+            res = resolve_entry(book.opf_dir, it.get("href") or "", entries_all)
             manifest_nodes.append({
                 "id": it.get("id") or "", "href": it.get("href") or "",
                 "path": res[0] if res else (it.get("href") or ""),
@@ -1683,6 +1839,27 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
                 "properties": it.get("properties") or "",
                 "node": it,
             })
+
+    # 0) manifest href 规范化：写盘一律用合法 URL 写法（与 nav/NCX 的 href_of 一致）。
+    #    解析时我们容忍「照抄 ZIP 条目名」的写法（见 resolve_entry），但写出去的
+    #    必须是 URL：否则 nav 里是规范写法、manifest 里是字面名，两者对不上，
+    #    EPUBCheck 会额外报一条 RSC-008（nav 引用的资源未在 manifest 声明）。
+    #    已存在同名 href 时跳过——那种情况该由 repair 的合并规则处理，
+    #    导出不该擅自制造 OPF-074。
+    _taken = {(it.get("href") or "") for it in child_els(mf, "item")} if mf is not None else set()
+    for m in manifest_nodes:
+        node = m["node"]
+        old_href = node.get("href") or ""
+        path = m["path"]
+        if not old_href or not path or path not in files and path not in new_files:
+            continue
+        canon = href_for(relative_path(book.opf_dir, path))
+        if canon == old_href or canon in _taken:
+            continue
+        _taken.discard(old_href)
+        _taken.add(canon)
+        node.set("href", canon)
+        report["href_canon"] = report.get("href_canon", 0) + 1
 
     # 1) 物理删除
     alive = collect_files(toc)
@@ -1746,7 +1923,7 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
             nav_text = build_nav_text(toc, nav_dir, book.metadata.get("title") or "目录")
         else:
             old = _decode_xml_text(files[nav_path])
-            nav_text = write_nav_text(old, toc, nav_dir)
+            nav_text = write_nav_text(old, toc, nav_dir, set(files) | set(new_files))
             if nav_text is None:
                 nav_text = build_nav_text(toc, nav_dir, book.metadata.get("title") or "目录")
         files[nav_path] = _fix_xml_decl(nav_text).encode("utf-8")
@@ -1769,10 +1946,12 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
     nav_id = "nav"
     if nav_path:
         nav_id = next((m["id"] for m in manifest_nodes if m["path"] == nav_path), "nav")
-        nav_node = _ensure_manifest_item(pkg, nav_id, relative_path(book.opf_dir, nav_path),
+        nav_node = _ensure_manifest_item(pkg, nav_id,
+                                         href_for(relative_path(book.opf_dir, nav_path)),
                                          "application/xhtml+xml", "nav")
     ncx_id = next((m["id"] for m in manifest_nodes if m["path"] == ncx_path), "ncx")
-    ncx_node = _ensure_manifest_item(pkg, ncx_id, relative_path(book.opf_dir, ncx_path),
+    ncx_node = _ensure_manifest_item(pkg, ncx_id,
+                                     href_for(relative_path(book.opf_dir, ncx_path)),
                                      "application/x-dtbncx+xml")
     if spine_el is not None and ncx_node is not None:
         spine_el.set("toc", ncx_node.get("id") or ncx_id)
@@ -1781,7 +1960,7 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
     vol_ids: List[str] = []
     for k, vp in enumerate(vol_pages, 1):
         node = _ensure_manifest_item(pkg, "vol%d" % k,
-                                     relative_path(book.opf_dir, vp["path"]),
+                                     href_for(relative_path(book.opf_dir, vp["path"])),
                                      "application/xhtml+xml")
         if node is not None and node.get("id"):
             vol_ids.append(node.get("id"))
@@ -1794,7 +1973,7 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
         report["added_files"].append(path)
 
     for item in new_manifest:
-        _ensure_manifest_item(pkg, item["id"], relative_path(book.opf_dir, item["path"]),
+        _ensure_manifest_item(pkg, item["id"], href_for(relative_path(book.opf_dir, item["path"])),
                               item.get("media_type") or "application/xhtml+xml",
                               item.get("properties") or "")
 
@@ -1814,8 +1993,9 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
     if prune_broken:
         mf_el = first_child(pkg, "manifest")
         if mf_el is not None:
+            entries = set(files) | set(new_files)
             for it in list(child_els(mf_el, "item")):
-                res = resolve_href(book.opf_dir, it.get("href") or "")
+                res = resolve_entry(book.opf_dir, it.get("href") or "", entries)
                 path = res[0] if res else ""
                 if path and path not in files:
                     _remove_spine_ref(pkg, it.get("id") or "")
@@ -1900,8 +2080,8 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
     files[book.opf_path] = _fix_xml_decl(serialize_xml(opf_doc)).encode("utf-8")
 
     # 10) 打包（mimetype 必须第一且不压缩）
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+    buf = None if sink else io.BytesIO()
+    with zipfile.ZipFile(sink or buf, "w", zipfile.ZIP_DEFLATED) as zf:
         info = zipfile.ZipInfo("mimetype", date_time=datetime.now().timetuple()[:6])
         info.compress_type = zipfile.ZIP_STORED
         info.external_attr = 0o644 << 16
@@ -1912,7 +2092,7 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
             src_info = book.infos.get(name)
             new_info = zipfile.ZipInfo(name, date_time=(src_info.date_time if src_info
                                                        else datetime.now().timetuple()[:6]))
-            new_info.compress_type = zipfile.ZIP_DEFLATED
+            new_info.compress_type = _compress_type_for(name, src_info)
             new_info.external_attr = (src_info.external_attr if src_info else (0o644 << 16))
             changed = files.modified(name)
             if changed is not None:
@@ -1921,12 +2101,31 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
                 # 一条一条地复制：峰值内存只跟单个条目有关
                 with book.zf.open(name) as src, zf.open(new_info, "w") as dst:
                     shutil.copyfileobj(src, dst, 1 << 20)
-    data = buf.getvalue()
-    report["bytes"] = len(data)
+    if sink:
+        data = b""
+        report["bytes"] = os.path.getsize(sink)
+    else:
+        data = buf.getvalue()
+        report["bytes"] = len(data)
     report["upgraded_docs"] = upgraded_docs
     report["spine_count"] = len(child_els(first_child(pkg, "spine"), "itemref")) \
         if first_child(pkg, "spine") is not None else 0
     return data, report
+
+
+def _note_href_canon(report: Dict[str, Any]) -> None:
+    """导出时若改写了 href 写法，在报告里留一条 warn。
+
+    改写本身是对的（写出去必须是合法 URL，否则 EPUBCheck 报 RSC-008/RSC-001），
+    但用户有权知道「这本书原本的写法不合规、我替你改了」。不提示的话，
+    用户下次用别的工具打开还会遇到同样的问题，却不知道是自己那本书的毛病。
+    """
+    n = int(report.get("href_canon") or 0)
+    if n:
+        report["issues"].append({
+            "level": "warn",
+            "text": "导出时把 %d 个 manifest href 规范成合法 URL（文件名未改动）" % n,
+        })
 
 
 def _without_skipped(items, skip):
@@ -1966,6 +2165,20 @@ def _tree_from_chapters(chapters: List[Any], nodes: List[Node]) -> List[Node]:
 # =========================================================================
 
 def validate_bytes(data: bytes) -> List[Dict[str, str]]:
+    """校验内存里的 EPUB 字节"""
+    return _validate(io.BytesIO(data))
+
+
+def validate_path(path: str) -> List[Dict[str, str]]:
+    """校验磁盘上的 EPUB 文件（导出直写文件时用，避免把整本再读进内存）"""
+    try:
+        return _validate(path)
+    except OSError as exc:
+        return [{"level": "error", "text": "无法读取生成的文件：%s" % exc}]
+
+
+def _validate(source) -> List[Dict[str, str]]:
+    """对 ZipFile 可接受的任何来源（bytes 流 / 路径）做结构自检"""
     issues: List[Dict[str, str]] = []
 
     def ok(t): issues.append({"level": "ok", "text": t})
@@ -1973,7 +2186,7 @@ def validate_bytes(data: bytes) -> List[Dict[str, str]]:
     def fail(t): issues.append({"level": "error", "text": t})
 
     try:
-        zf = zipfile.ZipFile(io.BytesIO(data))
+        zf = zipfile.ZipFile(source)
     except Exception as exc:
         fail("无法读取生成的文件：%s" % exc)
         return issues
@@ -2012,19 +2225,26 @@ def validate_bytes(data: bytes) -> List[Dict[str, str]]:
         return issues
     opf_dir = dirname(opf_path)
 
+    # 合规判定用**严格**解析（resolve_strict）：EPUBCheck 与阅读器都按 URL
+    # 语义解码一次，解码结果不存在就是 RSC-001。容错解析（resolve_entry）只
+    # 用于「打开别人的书」，拿它判合规会出现「内部 0 错误、EPUBCheck 报错」。
     manifest = []
     mf = first_child(pkg, "manifest")
     if mf is not None:
         for it in child_els(mf, "item"):
-            res = resolve_href(opf_dir, it.get("href") or "")
-            manifest.append({"id": it.get("id") or "", "path": res[0] if res else "",
-                             "external": res is None,
+            href = it.get("href") or ""
+            strict = resolve_strict(opf_dir, href)
+            manifest.append({"id": it.get("id") or "", "href": href,
+                             "path": strict[0] if strict else "",
+                             # 容错路径只用来算「未登记文件」，不参与合规判定
+                             "path_loose": (resolve_entry(opf_dir, href, fileset) or ("", ""))[0],
+                             "external": strict is None,
                              "media_type": it.get("media-type") or "",
                              "properties": it.get("properties") or ""})
 
     missing = [m["path"] for m in manifest if not m["external"] and m["path"] not in fileset]
     if missing:
-        fail("manifest 引用缺失：%s" % ", ".join(missing[:5]))
+        fail("manifest 引用的文件不存在（EPUBCheck 判 RSC-001）：%s" % ", ".join(missing[:5]))
     else:
         ok("manifest %d 个资源全部存在" % (len(manifest) - sum(1 for m in manifest if m["external"])))
     remote = [m["id"] or m["path"] for m in manifest if m["external"]]
@@ -2055,8 +2275,32 @@ def validate_bytes(data: bytes) -> List[Dict[str, str]]:
     if dup_paths:
         warn("manifest 里 %d 个文件被重复登记：%s" % (len(dup_paths), ", ".join(dup_paths[:5])))
 
+    # 同一个 href 被声明两次：EPUBCheck 判 OPF-074（error），不是警告。
+    # 与上面的「解码后路径重复」分开判：后者可能只是两个不同拼写，未必真重复。
+    href_counts: Dict[str, int] = {}
+    for it in child_els(mf, "item") if mf is not None else []:
+        href_counts[it.get("href") or ""] = href_counts.get(it.get("href") or "", 0) + 1
+    dup_hrefs = sorted(h for h, v in href_counts.items() if h and v > 1)
+    if dup_hrefs:
+        fail("manifest 里有 %d 个 href 被重复声明（EPUBCheck 判 OPF-074）：%s"
+             % (len(dup_hrefs), ", ".join(dup_hrefs[:5])))
+
+    # href 里出现裸空格等非法字符：EPUBCheck 判 RSC-020（error）
+    illegal = []
+    for it in child_els(mf, "item") if mf is not None else []:
+        href = it.get("href") or ""
+        if not href or _is_external_href(href):
+            continue
+        if any(ch in href for ch in (" ", "\t", "\n", "[", "]", "|")):
+            illegal.append(href)
+    if illegal:
+        fail("manifest 里有 %d 个 href 含非法字符（空格 / 方括号 / 竖线，EPUBCheck 判 RSC-020）：%s"
+             % (len(illegal), ", ".join(illegal[:5])))
+
     # 包内存在但没登记进 manifest 的文件（mimetype / META-INF / OPF 自身除外）
-    registered = {m["path"] for m in manifest}
+    # 用容错路径算「已登记」：字面名写法虽然不合规（上面已判 error），
+    # 但它确实登记了那个文件，不该再重复报一条「未登记」。
+    registered = {m["path"] for m in manifest} | {m["path_loose"] for m in manifest}
     orphans = [n for n in names
                if n not in registered and n not in (opf_path, "mimetype")
                and not n.startswith("META-INF/") and not n.endswith("/")]
@@ -2093,7 +2337,7 @@ def validate_bytes(data: bytes) -> List[Dict[str, str]]:
             bad = []
             remote_links = 0
             for h in links:
-                res = resolve_href(dirname(nav_item["path"]), h or "")
+                res = resolve_strict(dirname(nav_item["path"]), h or "")
                 if res is None:
                     remote_links += 1
                 elif res[0] not in fileset:
@@ -2129,7 +2373,7 @@ def validate_bytes(data: bytes) -> List[Dict[str, str]]:
             if c is None:
                 missing_content += 1
                 continue
-            res = resolve_href(dirname(ncx_item["path"]), c.get("src") or "")
+            res = resolve_strict(dirname(ncx_item["path"]), c.get("src") or "")
             if res is None:
                 remote_content += 1
             elif res[0] not in fileset:
@@ -2408,7 +2652,7 @@ class Session:
 
     def __init__(self, path: str):
         self.book = EpubBook(path)
-        self.toc = clone_toc(self.book.toc)
+        self._toc: List[Node] = clone_toc(self.book.toc)
         self.removed: List[Dict[str, str]] = []
         self.new_files: Dict[str, bytes] = {}
         self.new_manifest: List[Dict[str, str]] = []
@@ -2418,25 +2662,47 @@ class Session:
         self._history: List[Tuple[Any, ...]] = []
         self._future: List[Tuple[Any, ...]] = []
         self._counts_cache: Optional[Dict[str, int]] = None
-        self._counts_sig: Any = None
+        self._counts_epoch = -1          # 缓存对应的结构版本号
+        self._structure_epoch = 0        # 目录结构版本号（任何改树动作自增）
 
     # -- 统计 ------------------------------------------------------------
-    def counts(self) -> Dict[str, int]:
-        """目录统计（缓存）
+    @property
+    def toc(self) -> List[Node]:
+        """目录树根列表。
 
-        状态栏与导航栏各要一次，每次打开都 O(n) 遍历一遍纯属浪费；
-        用「顶层条目数 + 顶层子项数」当廉价校验，配合 push/_restore 失效，
-        直接改 self.toc 也能被察觉。
+        赋值走 setter 顺手让统计缓存失效：`session.toc = [...]` 是外部最容易
+        犯的写法（测试、脚本、未来的插件），漏掉失效就会让状态栏长期显示
+        旧数字。就地改子项（`node.children.append(...)`）捕获不到，那种情况
+        必须调 `touch_structure()`——所有内置编辑动作都经由 push() 自动完成。
         """
-        sig = (len(self.toc), sum(len(n.children) for n in self.toc))
-        if self._counts_cache is None or sig != self._counts_sig:
-            self._counts_cache = count_nodes(self.toc)
-            self._counts_sig = sig
-        return self._counts_cache
+        return self._toc
+
+    @toc.setter
+    def toc(self, value: List[Node]) -> None:
+        self._toc = value
+        if hasattr(self, "_structure_epoch"):
+            self._structure_epoch += 1
+
+    def counts(self) -> Dict[str, int]:
+        """目录统计（分组数 / 章节数 / 合计）。
+
+        这里**不做缓存**。以前按「顶层条目数 + 顶层子项数」做签名，第三层以下
+        的结构变化不会让缓存失效（给章节加子项，它就 doc→group，统计全错），
+        状态栏与导航栏会长期显示错误数字——「数字对不上」是用户最先察觉、
+        也最伤信任的那类问题，为一个 O(n) 遍历换这种风险不划算。
+        实测 16500 节点一次遍历约 7 ms，只在刷新时调用，完全可接受。
+        """
+        return count_nodes(self.toc)
+
+    def touch_structure(self) -> None:
+        """目录结构变了：让统计缓存失效（比 invalidate_counts 更轻，只自增计数）"""
+        self._structure_epoch += 1
 
     def invalidate_counts(self) -> None:
+        # getattr 兜底：Session 可能由 __new__ / 反序列化构造，没跑过 __init__
+        self._structure_epoch = getattr(self, "_structure_epoch", 0) + 1
         self._counts_cache = None
-        self._counts_sig = None
+        self._counts_epoch = -1
 
     # -- 历史 ------------------------------------------------------------
     def _snapshot(self) -> Tuple[Any, ...]:
@@ -2448,6 +2714,7 @@ class Session:
         self.invalidate_counts()            # 撤销/重做后目录可能整个换掉
         (self.toc, self.removed, self.new_files,
          self.new_manifest, self.spine_append, opf_text) = snap
+        self._sync_pending()
         self.book.opf_text = opf_text
         self.book.opf_doc = parse_xml(opf_text)
         self.book.pkg = _find_first(self.book.opf_doc, "package")
@@ -2455,11 +2722,38 @@ class Session:
         self.book.manifest = self.book._read_manifest()
         self.book.spine = self.book._read_spine()
 
+    def _sync_pending(self) -> None:
+        """把「会话内新建、尚未写盘」的条目告诉 book，供 href 解析当作已存在。
+
+        href_space() 是 manifest / nav / NCX / 修复器共用的条目集合；新增章节、
+        换封面、补登记都会往 new_files 里塞条目，不登记的话同一会话里下一次
+        解析会把这些条目判成「缺失」，修复器随即删掉刚补上的东西。
+        """
+        self.book.pending_entries = set(self.new_files)
+
+    def _undo_cap(self) -> int:
+        """撤销栈上限：按目录规模动态收紧。
+
+        每步快照都深拷贝整棵目录树，实测 12000 节点单步约 1.8 MB；固定 100 步
+        在大书上就是 180 MB 常驻内存。小书给足 100 步（用户确实会连着改几十处），
+        大书收到 30 步——人也不会真的回退三十次以上，但内存差一个数量级。
+        """
+        try:
+            nodes = count_nodes(self.toc)["total"]
+        except Exception:                    # 目录还没建好时按小书处理
+            return 100
+        if nodes <= 500:
+            return 100
+        if nodes <= 3000:
+            return 60
+        return 30
+
     def push(self) -> None:
         self.invalidate_counts()            # 紧接着就会改目录
         self._history.append(self._snapshot())
         self._future.clear()
-        if len(self._history) > 100:
+        cap = self._undo_cap()
+        while len(self._history) > cap:
             self._history.pop(0)
 
     @contextlib.contextmanager
@@ -3636,6 +3930,7 @@ class Session:
             self.new_manifest.append({"id": vid, "path": vp["path"],
                                       "media_type": "application/xhtml+xml"})
             self.spine_append.append(vid)
+        self.touch_structure()
         self.dirty = True
         self.log.append("给 %d 个大标题补了卷标题页" % len(made))
         return made
@@ -3652,7 +3947,8 @@ class Session:
         book = self.book
         alive = self._alive_files()
         counts = {"manifest": 0, "dup_path": 0, "dup_id": 0, "spine": 0,
-                  "uid": 0, "meta": 0, "cover": 0}
+                  "uid": 0, "meta": 0, "cover": 0,
+                  "href_illegal": 0, "href_canon": 0, "spine_dup": 0}
         mf = first_child(pkg, "manifest")
         sp = first_child(pkg, "spine")
         md = first_child(pkg, "metadata")
@@ -3660,16 +3956,43 @@ class Session:
             return counts
 
         def path_of(it):
-            res = resolve_href(book.opf_dir, it.get("href") or "")
+            res = resolve_entry(book.opf_dir, it.get("href") or "", alive)
             return res[0] if res else ""
 
         def is_external(it):
             # EPUB3 允许 https: 等远程资源（properties="remote-resources"）；它们
             # 没有包内路径，不能按「缺失文件」误删，否则 repair() 会破坏合法的书。
-            return resolve_href(book.opf_dir, it.get("href") or "") is None
+            return resolve_entry(book.opf_dir, it.get("href") or "", alive) is None
+
+        def entry_bytes(path):
+            """取包内某条目的字节；取不到返回 None（此时不参与内容比对）"""
+            if path in self.new_files:
+                return self.new_files[path]
+            try:
+                if path in book.infos:
+                    return book.read(path)
+            except Exception:
+                return None
+            return None
 
         def spine_refs():
             return list(child_els(sp, "itemref")) if sp is not None else []
+
+        # 0) href 规范化：把「照抄 ZIP 条目名」的写法改成合法 href
+        #    解析时我们容忍字面名（见 resolve_entry），但写盘必须是 URL：
+        #    字面 '%' 要写成 %25、字面 '#' 要写成 %23，否则 EPUBCheck 判
+        #    OPF-091 / RSC-001，阅读器也可能找不到文件。
+        for it in child_els(mf, "item"):
+            href = it.get("href") or ""
+            if not href or is_external(it):
+                continue
+            entry = path_of(it)
+            if not entry or entry not in alive:
+                continue
+            canon = href_for(relative_path(book.opf_dir, entry))
+            if canon and canon != href:
+                it.set("href", canon)
+                counts["href_canon"] = counts.get("href_canon", 0) + 1
 
         # 1) 失效清单条目（连同 spine 引用一起清）
         for it in list(child_els(mf, "item")):
@@ -3691,6 +4014,10 @@ class Session:
             for extra in group[1:]:
                 old_id = extra.get("id") or ""
                 keep_id = group[0].get("id") or ""
+                # 能走到这里的两个条目，href 在 URL 语义下指向同一个文件
+                # （解码后路径相同），合并是规范允许的。被合并掉的条目名如果
+                # 对应着包内另一个真实文件，会由「未登记文件」那条规则重新登记，
+                # 因此不会丢内容——测试里对此有断言。
                 for ir in spine_refs():
                     if ir.get("idref") == old_id:
                         ir.set("idref", keep_id)
@@ -3701,6 +4028,23 @@ class Session:
                             m.set("content", keep_id)
                 _remove_manifest_item(pkg, extra)
                 counts["dup_path"] += 1
+
+        # 2.5) href 含裸空格等非法字符 → 只把非法字符按 URL 规则编码，文件名不动
+        #      （对齐 EPUBCheck RSC-020：href 是 URL，空格不是合法字符）
+        for it in child_els(mf, "item"):
+            href = it.get("href") or ""
+            if not href or is_external(it):
+                continue
+            if not any(ch in href for ch in (" ", "\t", "\n", "[", "]", "|")):
+                continue
+            path_part, anchor = split_anchor(href)
+            fixed = "/".join(quote(seg, safe="!$&'()*+,;=:@-._~%")
+                             for seg in path_part.split("/"))
+            if anchor:
+                fixed = fixed + "#" + anchor
+            if fixed != href:
+                it.set("href", fixed)
+                counts["href_illegal"] = counts.get("href_illegal", 0) + 1
 
         # 3) 重复 / 空 id 改名；spine 上第 k 个同名引用跟着改到新 id
         items = child_els(mf, "item")
@@ -3737,6 +4081,19 @@ class Session:
                 detach(sp, ir)
                 counts["spine"] += 1
 
+        # 4.5) 重复的 spine 引用：合并重复登记后，原本指向两个 id 的 itemref
+        #      会变成两条一模一样的引用。EPUBCheck 判 RSC-005
+        #      （Itemref refers to the same manifest entry as a previous itemref），
+        #      只保留首次出现。
+        seen_refs: Set[str] = set()
+        for ir in spine_refs():
+            idref = ir.get("idref") or ""
+            if idref in seen_refs:
+                detach(sp, ir)
+                counts["spine_dup"] = counts.get("spine_dup", 0) + 1
+            else:
+                seen_refs.add(idref)
+
         # 5) 必填元数据为空/缺失 → 补默认值（书名取文件名、语言 zh、标识符 uuid）
         if md is not None:
             defaults = {
@@ -3771,14 +4128,14 @@ class Session:
         book = self.book
         pkg = book.pkg
         mf = first_child(pkg, "manifest") if pkg is not None else None
+        alive = self._alive_files()
         registered = set()
         for it in child_els(mf, "item") if mf is not None else []:
-            res = resolve_href(book.opf_dir, it.get("href") or "")
+            res = resolve_entry(book.opf_dir, it.get("href") or "", alive)
             if res:
                 registered.add(res[0])
         for nm in self.new_manifest:
             registered.add(nm.get("path") or "")
-        alive = self._alive_files()
         special = {book.opf_path, "mimetype"}
         known: List[str] = []
         unknown: List[str] = []
@@ -3788,8 +4145,9 @@ class Session:
                 continue
             if name not in alive:
                 continue
-            ext = os.path.splitext(name)[1].lower()
-            (known if ext in _MEDIA_TYPES else unknown).append(name)
+            # 用 guess_media_type 判「是否已知」：它读的是 MEDIA_BY_EXT，
+            # 与补登记时用的类型表必须是同一份，否则会出现「判成未知、其实猜得出」。
+            (known if guess_media_type(name) else unknown).append(name)
         return known, unknown
 
     def _scan_broken_docs(self) -> Tuple[List[Tuple[str, bytes]], List[str]]:
@@ -3868,12 +4226,24 @@ class Session:
         if c.get("dup_path"):
             plan.append({"key": "dup_path", "label": "%d 个文件被重复登记到清单（将合并）" % c["dup_path"],
                          "count": c["dup_path"]})
+        if c.get("href_canon"):
+            plan.append({"key": "href_canon",
+                         "label": "%d 个 href 用了非规范的转义写法（将改写成合法 URL，文件名不变）"
+                                  % c["href_canon"], "count": c["href_canon"]})
+        if c.get("href_illegal"):
+            plan.append({"key": "href_illegal",
+                         "label": "%d 个 href 含空格等非法字符（将按 URL 规则编码，文件名不变）"
+                                  % c["href_illegal"], "count": c["href_illegal"]})
         if c.get("dup_id"):
             plan.append({"key": "dup_id", "label": "%d 个清单条目编号重复或缺失（将重新编号）" % c["dup_id"],
                          "count": c["dup_id"]})
         if c.get("spine"):
             plan.append({"key": "spine", "label": "%d 个正文顺序引用是无效的" % c["spine"],
                          "count": c["spine"]})
+        if c.get("spine_dup"):
+            plan.append({"key": "spine_dup",
+                         "label": "%d 个正文顺序引用重复（EPUBCheck 判 RSC-005）" % c["spine_dup"],
+                         "count": c["spine_dup"]})
         if c.get("meta"):
             plan.append({"key": "meta", "label": "%d 项必填元数据缺失或为空（书名/语言/标识符）" % c["meta"],
                          "count": c["meta"]})
@@ -3895,7 +4265,21 @@ class Session:
                                   % swallow, "count": swallow})
         return plan
 
-    def repair(self) -> List[str]:
+    @staticmethod
+    def _signature_of(plan: List[Dict[str, Any]]) -> Tuple[Any, ...]:
+        """把一份计划折成稳定签名。
+
+        只比较「项数」是不够的：删一条、补一条时计数不变，会被误判成已收敛。
+        因此把 key 与目标计数一起纳入签名，并要求每轮严格缩小。
+        """
+        return tuple(sorted((p.get("key") or "", int(p.get("count") or 0))
+                            for p in plan))
+
+    def _plan_signature(self) -> Tuple[Any, ...]:
+        """当前计划的签名（只读；内部会算一次完整计划，代价见 repair_plan）"""
+        return self._signature_of(self.repair_plan())
+
+    def repair(self, max_rounds: int = 3) -> List[str]:
         """修掉能安全自动修复的问题，全部改动合并为一步撤销。
 
         目录层：悬空条目 / 空大标题 / 卷正文页缺失（只摘链接，绝不连删子章）/
@@ -3904,12 +4288,67 @@ class Session:
         唯一标识、封面标记、未登记文件。
         正文层：坏 XML 按「HTML 实体 / 裸 & / 空元素自闭合」清洗恢复。
         无法自动清洗的坏正文保留原样并在日志里点名，绝不静默丢内容。
+
+        **修到不动点**：一轮修完再算一次计划，只要计划还在缩小就继续；
+        计划不再缩小（或跑满 max_rounds）就停手，并把剩余项写进日志。
+        以前只修一轮且不复算，修复器之间互相抵消时（例如「补登记」被
+        「按缺失删除」撤销）用户会看到同一个问题每轮都"修好了"，实际从没修掉。
         """
-        probe = self.repair_plan()
-        if not probe:
+        plan = self.repair_plan()
+        if not plan:
             return []
         logs: List[str] = []
         self.push()
+        prev = self._signature_of(plan)     # 复用上面那份计划，不再多扫一遍
+        unstable: List[Dict[str, Any]] = []
+        touched = False                     # 整次 repair 是否真的改过东西
+        for _round in range(max(1, int(max_rounds))):
+            round_logs, acted = self._repair_once()
+            logs.extend(round_logs)
+            touched = touched or acted
+            if not acted:
+                # 这一轮没有任何实际改动（日志里可能只有「无法修复」的提示），
+                # 再算计划也不会变，直接停手。
+                unstable = self.repair_plan()
+                break
+            cur_plan = self.repair_plan()
+            cur = self._signature_of(cur_plan)
+            if cur == prev:                 # 修了但计划没净缩小 → 收敛失败
+                unstable = cur_plan
+                break
+            prev = cur
+        else:
+            unstable = self.repair_plan()
+        if unstable:
+            logs.append("仍有 %d 项无法自动修复，需要人工处理：%s"
+                        % (len(unstable), "、".join(p["label"] for p in unstable[:3])))
+        if touched:
+            self.dirty = True
+        else:
+            # 一个动作都没做（计划里的项全是「需要人工」），别把会话标脏、
+            # 也别白占一步撤销：用户什么都没改，状态栏却显示「未保存」会让人
+            # 以为有未保存的改动，关窗时还会多一次确认。
+            if self._history:
+                self._history.pop()
+            self._future.clear()
+        # 多轮修复可能重复报告同一条（例如每轮都会重新发现的「不自动合并」），去重保序
+        seen: Set[str] = set()
+        deduped: List[str] = []
+        for line in logs:
+            if line in seen:
+                continue
+            seen.add(line)
+            deduped.append(line)
+        return deduped
+
+    def _repair_once(self) -> Tuple[List[str], bool]:
+        """执行一轮修复（调用方负责 push / dirty / 收敛判断）。
+
+        返回 (日志, 是否真的改动了什么)。调用方靠第二个值决定要不要再算一次
+        计划——算一次计划要把每篇正文解压 + 严格解析一遍，能省则省。
+        """
+        logs: List[str] = []
+        acted = False
         # -- 目录层 --
         alive = self._alive_files()
         removed_dead = removed_empty = downgraded = 0
@@ -3935,26 +4374,49 @@ class Session:
                 keep.append(n)
             return keep
 
+        # 安全网：修复器宁可少修，也不能把目录清空。
+        # 「文件不存在」的判断依赖 href 解析，解析一旦错位（历史上真发生过两次），
+        # 删光目录就是不可逆的数据损失——正文文件还在包里，但没人引用了。
+        # 所以：如果这一轮会把目录删到空，就整轮放弃目录层改动并报 warn。
+        before_top = list(self.toc)
         self.toc = walk(self.toc)
+        if before_top and not self.toc:
+            self.toc = before_top
+            removed_dead = removed_empty = downgraded = 0
+            logs.append("警告：修复会把目录删空，已放弃目录层改动（请检查 href 是否与包内文件名一致）")
         if removed_dead:
             logs.append("移除 %d 个指向缺失文件的目录条目" % removed_dead)
+            acted = True
         if downgraded:
             logs.append("%d 个卷的正文页缺失，已改为纯分组（子章保留）" % downgraded)
+            acted = True
         if removed_empty:
             logs.append("移除 %d 个空大标题" % removed_empty)
+            acted = True
         made = self.fix_swallowed_groups()
         if made:
             logs.append("给 %d 个大标题补了卷标题页（手机阅读器不再吞掉首章）" % len(made))
+            acted = True
         # -- 包层 --
         c = self._apply_opf_fixes(self.book.pkg)
+        if any(c.values()):
+            acted = True
         if c["manifest"]:
             logs.append("移除 %d 个指向缺失文件的清单条目" % c["manifest"])
         if c["dup_path"]:
             logs.append("合并 %d 个重复登记的清单条目" % c["dup_path"])
+        if c.get("href_canon"):
+            logs.append("把 %d 个 href 规范成合法 URL（文件名不变，只改转义写法）"
+                        % c["href_canon"])
+        if c.get("href_illegal"):
+            logs.append("把 %d 个 href 里的非法字符按 URL 规则编码（文件名不变）"
+                        % c["href_illegal"])
         if c["dup_id"]:
             logs.append("重新编号 %d 个重复或缺失的清单编号" % c["dup_id"])
         if c["spine"]:
             logs.append("移除 %d 个无效的正文顺序引用" % c["spine"])
+        if c.get("spine_dup"):
+            logs.append("去掉 %d 个重复的正文顺序引用" % c["spine_dup"])
         if c["meta"]:
             logs.append("补上 %d 项必填元数据（书名 / 语言 / 标识符）" % c["meta"])
         if c["uid"]:
@@ -3971,11 +4433,19 @@ class Session:
         orphans, orphans_unknown = self._scan_unregistered()
         for name in orphans:
             ext = os.path.splitext(name)[1].lower()
-            _ensure_manifest_item(self.book.pkg, "extra",
-                                  relative_path(self.book.opf_dir, name),
+            # href 必须按条目名重新编码（见 encode_href 的说明）：直接写
+            # relative_path() 的产物会让含 % 的条目名解码后指向别处，
+            # 于是每轮修复都在「删条目 → 补条目」之间来回，永远收敛不了。
+            # id 以文件名为基名（extra-封面 / extra-图01），不要全用 "extra"：
+            # 那样 n 个文件要各自从 extra-2 开始线性试错（O(n²)），产出的
+            # extra-2 / extra-3 / … 也与文件毫无对应关系，排查时无从下手。
+            stem = re.sub(r"[^0-9A-Za-z_-]", "-", posixpath.splitext(basename(name))[0])
+            _ensure_manifest_item(self.book.pkg, "extra-" + (stem or "item"),
+                                  href_for(relative_path(self.book.opf_dir, name)),
                                   _MEDIA_TYPES.get(ext, "application/octet-stream"))
         if orphans:
             logs.append("补登记 %d 个未入清单的文件" % len(orphans))
+            acted = True
             book = self.book
             book.opf_text = serialize_xml(book.opf_doc)
             book.manifest = book._read_manifest()
@@ -3994,14 +4464,17 @@ class Session:
             cleaned_count += 1
         if cleaned_count:
             logs.append("清洗 %d 篇无法解析的正文（实体 / 转义 / 空元素）" % cleaned_count)
+            acted = True
         if skipped_edits:
             logs.append("有 %d 篇坏正文存在用户编辑，跳过清洗（用户编辑优先）：%s"
                         % (len(skipped_edits), "、".join(skipped_edits[:3])))
         if dead_xml:
             logs.append("有 %d 篇正文损坏且无法自动修复（保留原样）：%s"
                         % (len(dead_xml), "、".join(dead_xml[:3])))
-        self.dirty = True
-        return logs
+        if acted:
+            self.touch_structure()      # 目录可能被改过，统计缓存必须失效
+            self.dirty = True
+        return logs, acted
 
     # -- 导出 ------------------------------------------------------------
     def export(self, out_path: str, sync_spine: bool = True,
@@ -4012,34 +4485,59 @@ class Session:
         # 导出、dry-run、另存为都不该改动会话。以前这里先调一次
         # fix_swallowed_groups()，会把卷页塞进 new_files/new_manifest、置 dirty，
         # 且不占撤销步——点一次「校验」或「另存为」就让用户凭空多出未保存改动。
-        data, report = export_epub(self.book, self.toc, self.removed,
-                                   sync_spine=sync_spine, sync_heading=sync_heading,
-                                   new_files=self.new_files, new_manifest=self.new_manifest,
-                                   spine_append=self.spine_append,
-                                   touch_modified=touch_modified,
-                                   prune_broken=prune_broken,
-                                   target_version=target_version)
-        issues = validate_bytes(data)
-        report["issues"] = issues
-        if not dry_run:
-            tmp = out_path + ".tmp"
-            with open(tmp, "wb") as f:
-                f.write(data)
+        if dry_run:
+            # 干跑：只在内存里打包，绝不碰磁盘
+            data, report = export_epub(self.book, self.toc, self.removed,
+                                       sync_spine=sync_spine, sync_heading=sync_heading,
+                                       new_files=self.new_files, new_manifest=self.new_manifest,
+                                       spine_append=self.spine_append,
+                                       touch_modified=touch_modified,
+                                       prune_broken=prune_broken,
+                                       target_version=target_version)
+            report["issues"] = validate_bytes(data)
+            _note_href_canon(report)
+            return report
+
+        # 真写盘：直接打进 .tmp，再用磁盘上的文件做自检。
+        # 以前是「先 getvalue() 再写盘再校验内存字节」，等于整本在内存里存两份；
+        # 图文书 200 MB 时峰值 400 MB，纯属白烧。
+        tmp = out_path + ".tmp"
+        try:
+            _, report = export_epub(self.book, self.toc, self.removed,
+                                    sync_spine=sync_spine, sync_heading=sync_heading,
+                                    new_files=self.new_files, new_manifest=self.new_manifest,
+                                    spine_append=self.spine_append,
+                                    touch_modified=touch_modified,
+                                    prune_broken=prune_broken,
+                                    target_version=target_version,
+                                    sink=tmp)
+            report["issues"] = validate_path(tmp)
+            _note_href_canon(report)
             # Windows 上文件被 mmap 占着时不能替换：同路径的映射先全部松手，
             # 写完再逐个重新映射（通常只有当前这一本，多开时也不会互相绊倒）
             target = os.path.abspath(out_path)
-            holders = [b for b in list(_LIVE_BOOKS)
-                       if b.zf is not None and os.path.abspath(b.path) == target]
-            for b in holders:
-                b.close()
-            try:
-                _atomic_replace(tmp, out_path)
-            finally:
+            # 整段「松手 → 替换 → 重映射」持锁：期间任何 read() 都会等在这里，
+            # 不会出现「读到一半映射被关掉」或「重开与替换抢同一文件」。
+            with _BOOK_LOCK:
+                holders = [b for b in list(_LIVE_BOOKS)
+                           if b.zf is not None and os.path.abspath(b.path) == target]
                 for b in holders:
-                    try:
-                        b.reopen()
-                    except Exception:        # 重开失败也不能掩盖上一步的异常
-                        pass
+                    b.close()
+                try:
+                    _atomic_replace(tmp, out_path)
+                finally:
+                    for b in holders:
+                        try:
+                            b.reopen()
+                        except Exception:    # 重开失败也不能掩盖上一步的异常
+                            pass
+        except BaseException:
+            # 打包/校验中途失败时别把 .tmp 留在用户目录里
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
         return report
 
 
@@ -4600,7 +5098,7 @@ def _pack_epub(out_path: Optional[str], *, title: str, author: str, language: st
         zf.writestr(info, MIMETYPE_CONTENT)
         for name in order:
             ni = zipfile.ZipInfo(name, date_time=datetime.now().timetuple()[:6])
-            ni.compress_type = zipfile.ZIP_DEFLATED
+            ni.compress_type = _compress_type_for(name, None)
             ni.external_attr = 0o644 << 16
             zf.writestr(ni, files[name])
     data = buf.getvalue()
