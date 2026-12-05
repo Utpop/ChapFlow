@@ -43,6 +43,33 @@ def _section(title: str, tips: str = "") -> QLabel:
     return lb
 
 
+class _SectionBlock(QWidget):
+    """卡片内部的一组「小标题 + 控件」。
+
+    三个对话框（追加 / 转换 / 新建）共用同一种分组方式：小标题在上、
+    控件在下、组内 6px、组与组之间由调用方给 14px。以前三页各写一套
+    （有的用 QLabel + 控件，有的用 gap 分隔，有的没有小标题），
+    同一张卡片里的分组看起来像随手拼的。
+    """
+
+    def __init__(self, title: str, tips: str = "", parent=None):
+        super().__init__(parent)
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 0, 0, 0)
+        self._lay.setSpacing(6)
+        self._lay.addWidget(_section(title, tips))
+
+    def add(self, w) -> None:
+        self._lay.addWidget(w)
+
+    def add_layout(self, layout) -> None:
+        self._lay.addLayout(layout)
+
+
+def _section_block(title: str, tips: str = "") -> "_SectionBlock":
+    return _SectionBlock(title, tips)
+
+
 def _para_chips(options: dict, value: str, tips: dict) -> "ChoiceChips":
     """段落模式用平铺标签，与分章方式的交互保持一致（整块可点、选中态实心）。
 
@@ -623,22 +650,13 @@ class ImportDialog(_PreviewZoomMixin, QDialog):
         opt.body().addWidget(self.docx_row)
         self.docx_row.setVisible(False)      # 选到 DOCX 才显示
         self._card_opt = opt
-
-        # ---- 分隔线 ----
-        _hr = QFrame()
-        _hr.setObjectName("Hr")
-        _hr.setFixedHeight(1)
-        opt.body().addWidget(_hr)
+        opt.body().addSpacing(12)
 
         # ---- ② 段落与编码 ----
-        self.para_block = QWidget()
-        pl = QVBoxLayout(self.para_block)
-        pl.setContentsMargins(0, 0, 0, 0)
-        pl.setSpacing(8)
-        pl.addWidget(_section("段落模式", "正文按什么规则划分段落"))
+        self.para_block = _section_block("段落模式", "正文按什么规则划分段落")
         self.para_chips = _para_chips(self.PARAS, "line", PARA_TIPS)
         self.para_chips.changed.connect(lambda *_: self._load_preview())
-        pl.addWidget(self.para_chips)
+        self.para_block.add(self.para_chips)
         opt.body().addWidget(self.para_block)
 
         checks = QHBoxLayout()
@@ -667,6 +685,7 @@ class ImportDialog(_PreviewZoomMixin, QDialog):
         checks.addWidget(self.cb_encoding)
         checks.addWidget(self.enc_combo)
         checks.addStretch(1)
+        opt.body().addSpacing(4)
         opt.body().addLayout(checks)
         lay.addWidget(opt)
 
@@ -960,31 +979,33 @@ class AddChapterDialog(QDialog):
         if self.selected_path:
             pos_opts.append(("接在所选目录项之后", "after"))
         pos_opts.append(("放到最前面（第 1 位）", "1"))
-        meta.body().addWidget(_section("插入位置", "新章节在目录里的位置；位置非法时会给出提示且不写入"))
+        pos_block = _section_block("插入位置", "新章节在目录里的位置；位置非法时会给出提示且不写入")
         self.pos_chips = ChoiceChips(
             pos_opts, value="after" if self.selected_path else "end",
             tip="新章节在目录里的位置；插入位置非法时会给出提示且不写入")
-        meta.body().addWidget(self.pos_chips)
-        meta.body().addSpacing(6)
+        pos_block.add(self.pos_chips)
+        meta.body().addWidget(pos_block)
+        meta.body().addSpacing(12)
 
-        trow = QHBoxLayout()
-        trow.setSpacing(10)
-        trow.addWidget(self._label("标题"))
+        # 标题也用同样的「小标题在上、控件在下」分组，与插入位置、分段方式一致；
+        # 以前它是「标签在左、输入框在右」的横向行，三组里的排法独一份。
+        title_block = _section_block("标题", "留空将自动命名（新章节 / 新章节 2 …）")
         self.title_edit = QLineEdit()
         self.title_edit.setPlaceholderText("留空将自动命名（新章节 / 新章节 2 …）")
         self.title_edit.setMaxLength(120)
         self.title_edit.setClearButtonEnabled(True)
-        trow.addWidget(self.title_edit, 1)
-        meta.body().addLayout(trow)
-        meta.body().addSpacing(6)
+        title_block.add(self.title_edit)
+        meta.body().addWidget(title_block)
+        meta.body().addSpacing(12)
 
-        meta.body().addWidget(_section("分段方式", "正文按什么规则划分段落"))
+        para_block = _section_block("分段方式", "正文按什么规则划分段落")
         self.para_chips = ChoiceChips(
             [(text, key) for key, text in self.PARAS.items()], "auto",
             tip="段落如何划分\n\n" + "\n".join(
                 "%s：%s" % (self.PARAS[k], self.PARA_TIPS.get(k, "")) for k in self.PARAS))
         self.para_chips.changed.connect(lambda *_: self._sync_state())
-        meta.body().addWidget(self.para_chips)
+        para_block.add(self.para_chips)
+        meta.body().addWidget(para_block)
         lay.addWidget(meta)
 
         text_card = Card("正文")
@@ -1930,15 +1951,11 @@ class NewBookDialog(_PreviewZoomMixin, QDialog):
         _hr.setFixedHeight(1)
         opt.body().addWidget(_hr)
 
-        # 段落模式用平铺标签，与上面的切分方式交互一致
-        self.para_row = QWidget()
-        pr = QVBoxLayout(self.para_row)
-        pr.setContentsMargins(0, 0, 0, 0)
-        pr.setSpacing(8)
-        pr.addWidget(_section("段落模式", "正文按什么规则划分段落"))
+        # 段落模式用分段控件，与上面的切分方式交互一致
+        self.para_row = _section_block("段落模式", "正文按什么规则划分段落")
         self.para_chips = _para_chips(self.PARAS, "line", PARA_TIPS)
         self.para_chips.changed.connect(lambda *_: self._load_preview())
-        pr.addWidget(self.para_chips)
+        self.para_row.add(self.para_chips)
         opt.body().addWidget(self.para_row)
 
         misc = QHBoxLayout()
@@ -1954,6 +1971,7 @@ class NewBookDialog(_PreviewZoomMixin, QDialog):
         self.enc_combo.setToolTip("自动识别错乱时才需要手动指定")
         misc.addWidget(self.enc_combo)
         misc.addStretch(1)
+        opt.body().addSpacing(4)
         opt.body().addLayout(misc)
 
         # 独立一行：切分依据是「标题样式」时也可能出现超长标题（段落被设成标题样式）
