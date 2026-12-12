@@ -1643,6 +1643,20 @@ _VOID_ELEMENTS = ("br", "hr", "img", "meta", "link", "input", "col", "area",
                   "base", "wbr", "embed", "param", "source", "track")
 _XML_ENTS = ("amp", "lt", "gt", "quot", "apos")
 
+#: HTML5 的布尔属性：合法 HTML 里可以只写名字、不写值。
+#:
+#: XML 不允许这种写法（属性必须有值），expat 报 invalid token，列号正好落在
+#: 属性名之后那个空格上。低质转换工具与手工编辑的 EPUB 里 `<img ... alt />`
+#: 极常见，整章会因此被判「无法解析」而阅读器一片空白。
+#: 只给这张表里的属性补空值：其余属性一概不动 —— 猜错属性值比报错更糟。
+_HTML_BOOL_ATTRS = frozenset((
+    "allowfullscreen", "alt", "async", "autofocus", "autoplay", "checked",
+    "controls", "default", "defer", "disabled", "formnovalidate", "hidden",
+    "inert", "ismap", "itemscope", "loop", "multiple", "muted", "nomodule",
+    "novalidate", "open", "playsinline", "readonly", "required", "reversed",
+    "selected", "truespeed",
+))
+
 _MEDIA_TYPES = {
     ".xhtml": "application/xhtml+xml", ".html": "application/xhtml+xml",
     ".htm": "application/xhtml+xml", ".css": "text/css",
@@ -1685,7 +1699,52 @@ def clean_xhtml_text(text: str) -> str:
                   lambda m: "<%s%s/>" % (m.group(1), m.group(2) or ""),
                   text, flags=re.I)
     text = re.sub(r"</(?:%s)>" % tags, "", text, flags=re.I)
+    # 4) HTML5 布尔属性补空值（alt -> alt=""）
+    #
+    # XML 要求属性必须带值。<img src="a.jpg" alt /> 这种写法在 HTML 里合法、
+    # 在 XML 里是语法错误（expat 报 invalid token，列号落在 alt 之后的空格上），
+    # 阅读器整章空白，而界面上只有一句「无法解析」，用户无从下手。
+    text = _fix_bool_attrs(text)
     return text
+
+
+#: 一个完整标签：<名字 属性... /?>
+_TAG_RE = re.compile(r"<([a-zA-Z][\w:.-]*)((?:\s+[^<>]*?)?)(\s*/?)>")
+
+#: 一个属性：名字，或 名字="值" / 名字='值'
+_ATTR_RE = re.compile(
+    "([a-zA-Z][\\w:.-]*)(\\s*=\\s*(?:\"[^\"]*\"|'[^']*'))?")
+
+
+def _fix_bool_attrs(text: str) -> str:
+    """给 HTML5 布尔属性补上空值：<img alt /> -> <img alt="" />。
+
+    为什么必须逐个标签扫属性，而不是一条正则搞定：一条正则只能锚定
+    「标签里最后一个属性」（它后面紧跟 >），遇到 <input checked disabled>
+    时只补得到 disabled，checked 仍是无值属性，文档照样解析失败。
+    这里按标签切开、逐个属性判断，一个标签上有几个布尔属性都能补齐。
+
+    只改 _HTML_BOOL_ATTRS 里的属性名，其余属性（含它们原有的值）原样返回，
+    因此对合法文档是恒等变换。
+    """
+    def fix_tag(m):
+        name, attrs, tail = m.group(1), m.group(2) or "", m.group(3) or ""
+        if not attrs.strip():
+            return m.group(0)
+        out = []
+        pos = 0
+        for a in _ATTR_RE.finditer(attrs):
+            out.append(attrs[pos:a.start()])
+            aname, aval = a.group(1), a.group(2)
+            if aval is None and aname.lower() in _HTML_BOOL_ATTRS:
+                out.append(aname + '=""')
+            else:
+                out.append(a.group(0))
+            pos = a.end()
+        out.append(attrs[pos:])
+        return "<" + name + "".join(out) + tail + ">"
+
+    return _TAG_RE.sub(fix_tag, text)
 
 
 def _try_clean_xhtml(data: bytes) -> Optional[bytes]:

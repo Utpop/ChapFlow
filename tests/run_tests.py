@@ -1962,6 +1962,69 @@ def test_linked_parts(tmp):
           "导出后重开：带卷首页的大标题仍被认作大标题")
 
 
+def test_bool_attr_clean(tmp):
+    print("[37a] 坏 XHTML 清洗：HTML5 布尔属性（alt / checked / controls）")
+    # XML 要求属性必须带值。<img alt /> 在 HTML 里合法、在 XML 里是语法错误
+    # （expat: invalid token，列号正好落在 alt 之后的空格上）。这类文档会让
+    # 阅读器整章空白，而界面上只有一句「无法解析」，用户无从修复。
+    cases = [
+        ('<p><img src="a.jpg" class="fit" alt /></p>', "alt 布尔属性"),
+        ('<img src="a.jpg" alt>', "alt 且未自闭合"),
+        ('<input type="checkbox" checked disabled>', "一个标签上多个布尔属性"),
+        ('<video controls autoplay src="a.mp4"></video>', "video 布尔属性"),
+        ('<p class="c"><img src="a.jpg" alt /><img src="b.jpg" alt /></p>', "同页两个 img"),
+    ]
+    for raw, label in cases:
+        out = E.clean_xhtml_text(raw)
+        check(E._strict_parse_error(out.encode("utf-8")) is None,
+              "%s：清洗后可严格解析（%s）" % (label, out))
+
+    # 合法写法必须原样返回：清洗器不能改用户的属性值
+    untouched = [
+        '<p class="x" title="a b">t</p>',
+        '<a href="x.html" title="t">l</a>',
+        '<img src="a.jpg" alt="" />',
+        "<img alt='x' src='a.jpg' />",
+        '<p>正文</p>',
+    ]
+    for raw in untouched:
+        eq(E.clean_xhtml_text(raw), raw, "合法标签原样保留：%s" % raw)
+
+    # 端到端：造一份只坏在布尔属性上的书，修复后应 0 错误
+    src_book = os.path.join(FIX, "book3.epub")
+    broken = os.path.join(tmp, "bool-attr.epub")
+    files, _infos = read_zip(src_book)
+    target = None
+    for name in files:
+        if name.endswith(".xhtml") and name.startswith("OEBPS/"):
+            target = name
+            break
+    check(target is not None, "找到一篇正文用于注入")
+    html = text_of(files, target)
+    html = html.replace("</body>", '<p><img src="p001.jpg" class="fit" alt /></p></body>')
+    files[target] = html.encode("utf-8")
+    with zipfile.ZipFile(src_book) as zin, zipfile.ZipFile(broken, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            data = files.get(info.filename)
+            if data is None:
+                continue
+            zout.writestr(info.filename, data)
+
+    check(E._strict_parse_error(files[target]) is not None,
+          "注入的文档确实解析失败（构造有效）")
+    s = E.Session(broken)
+    plan = s.repair_plan()
+    check(any(p["key"] == "broken_xml" for p in plan),
+          "修复计划识别出坏正文（%s）" % [p["key"] for p in plan])
+    s.repair()
+    out = os.path.join(tmp, "bool-attr-fixed.epub")
+    rep = s.export(out)
+    assert_no_errors(rep["issues"], "布尔属性修复后导出")
+    fixed, _ = read_zip(out)
+    check(E._strict_parse_error(fixed[target]) is None, "导出后该篇可严格解析")
+    check('alt=""' in text_of(fixed, target), "alt 已补成 alt=\"\"")
+
+
 def test_repair_deep(tmp):
     print("[37] 修复强化：清单重复 / 元数据 / 坏正文 / 未登记文件")
     s = E.Session(os.path.join(FIX, "dirty2.epub"))
@@ -2542,6 +2605,7 @@ def main():
         test_function_review_fixes(tmp)
         test_linked_parts(tmp)
         test_repair_deep(tmp)
+        test_bool_attr_clean(tmp)
         test_review_fixes_2(tmp)
         test_atomic_replace_retry(tmp)
         test_href_roundtrip(tmp)
