@@ -25,6 +25,31 @@ from ui.theme import build_qss  # noqa: E402
 APP_USER_MODEL_ID = "ChapFlow.Desktop.1"
 
 
+def _fatal_log(exc: BaseException) -> str:
+    r"""把启动异常写到 %LOCALAPPDATA%\ChapFlow\startup_error.log，返回路径。
+
+    窗口程序（console=False）没有控制台，打包后的异常要么被 PyInstaller 的
+    弹窗吞掉、要么根本走不到 Python（引导器阶段就退出了）。用户看到的是
+    「双击没反应」，而我们什么都拿不到。所以把能捕获到的异常落一份带栈的
+    日志——至少下一次用户能把这个文件发出来。
+    """
+    import traceback
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    folder = os.path.join(base, "ChapFlow")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "startup_error.log")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("ChapFlow %s\n" % __import__("chapflow").__version__)
+            fh.write("sys.executable = %s\n" % sys.executable)
+            fh.write("frozen = %s\n" % getattr(sys, "frozen", False))
+            fh.write("MEIPASS = %s\n\n" % getattr(sys, "_MEIPASS", ""))
+            traceback.print_exception(type(exc), exc, exc.__traceback__, file=fh)
+        return path
+    except Exception:
+        return ""
+
+
 def _set_windows_app_id() -> None:
     """让 Windows 把本进程当作独立应用（否则任务栏显示 Python 解释器的图标）"""
     if sys.platform != "win32":
@@ -74,6 +99,22 @@ def _selftest() -> int:
 
 
 def main(argv=None) -> int:
+    """入口：把启动期异常落盘后重新抛出（窗口程序看不到控制台）。"""
+    try:
+        return _main(argv)
+    except SystemExit:
+        raise
+    except BaseException as exc:          # noqa: BLE001 - 只为留证据，不吞异常
+        path = _fatal_log(exc)
+        if path:
+            try:
+                sys.stderr.write("启动失败，日志：%s\n" % path)
+            except Exception:
+                pass
+        raise
+
+
+def _main(argv=None) -> int:
     argv = list(sys.argv if argv is None else argv)
     if "--selftest" in argv[1:]:
         return _selftest()

@@ -2557,6 +2557,452 @@ def test_review_fixes_3(tmp):
     s9.book.close()
 
 
+def _build_messy_epub(path):
+    """合成一本「什么毛病都有」的 EPUB2：旧元数据 / 坏清单 / 坏 spine / 坏文档头 /
+    文件名含空格 / 未登记资源 / 非法 UUID / 未声明前缀。返回生成的文件路径。"""
+    opf = '''<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="missing-id" xmlns:opf="http://www.idpf.org/2007/opf">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:identifier id="isbn">urn:uuid:aaaa</dc:identifier>
+    <dc:title id="t1"></dc:title>
+    <dc:creator opf:file-as="Zhang San" opf:role="aut">张三</dc:creator>
+    <dc:language>zh_CN</dc:language>
+    <dc:publisher>   </dc:publisher>
+    <dc:subject></dc:subject>
+    <dc:date>2020年5月1日</dc:date>
+    <dc:description>简介</dc:description>
+    <meta name="cover" content="covimg"/>
+    <meta name="calibre:series" content="测试丛书"/>
+    <meta name="calibre:series_index" content="2"/>
+    <meta property="calibre:rating">5</meta>
+    <meta property="dcterms:modified" content="2020-01-01T00:00:00Z"/>
+    <meta property="vendor:foo" content="bar"/>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="css" href="Styles/style.css" media-type="text/css"/>
+    <item id="1bad" href="Text/ch 01.xhtml" media-type="text/html"/>
+    <item id="ch2" href="Text/ch02.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2dup" href="Text/ch02.xhtml" media-type="application/xhtml+xml"/>
+    <item id="gone" href="Text/missing.xhtml" media-type="application/xhtml+xml"/>
+    <item id="covimg" href="Images/cover.png" media-type="image/png"/>
+    <item id="ch3" href="Text/ch03.xhtml" media-type="application/xhtml+xml" properties="nav cover-image bogus"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="gone"/>
+    <itemref idref="1bad"/>
+    <itemref idref="ch2"/>
+    <itemref idref="ch2"/>
+    <itemref idref="ch3" linear="maybe"/>
+    <itemref idref="nope"/>
+  </spine>
+  <guide>
+    <reference type="text" title="正文" href="Text/ch 01.xhtml"/>
+    <reference type="cover" title="封面" href="Images/cover.png"/>
+    <reference type="toc" title="目录" href="Text/ch02.xhtml"/>
+  </guide>
+</package>
+'''
+    ncx = '''<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="urn:uuid:WRONG"/></head>
+  <docTitle><text>旧书</text></docTitle>
+  <navMap><navPoint id="n1" playOrder="1"><navLabel><text>旧章</text></navLabel>
+  <content src="Text/ch02.xhtml"/></navPoint></navMap>
+</ncx>
+'''
+    ch1 = '''<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
+<html>
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=utf-8"/>
+  <link rel="stylesheet" type="text/css" href="../Styles/style.css"/>
+</head>
+<body>
+  <h1>第一章 风起</h1>
+  <p>正文第一段&nbsp;带实体 &amp; 符号。</p>
+  <svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>
+</body>
+</html>
+'''  # 无 xmlns、无 title、&nbsp; 未定义实体、内联 SVG 无命名空间
+    ch2 = '''<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <title>  </title>
+  <script>var a = 1;</script>
+  <style>p { background: url("../Images/cover.png"); }</style>
+</head>
+<body>
+  <p>第二章正文。<a href="ch 01.xhtml">上一章</a></p>
+</body>
+</html>
+'''
+    ch3 = '''<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>第三章 归途</title></head>
+<body><p>第三章正文，不是目录。</p>
+  <math><mi>x</mi><mo>+</mo><mn>1</mn></math>
+</body>
+</html>
+'''
+    container = '''<?xml version="1.0" encoding="utf-8"?>
+<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="text/plain"/>
+  </rootfiles>
+</container>
+'''
+    with zipfile.ZipFile(path, "w") as z:
+        zi = zipfile.ZipInfo("mimetype", date_time=(2020, 1, 1, 0, 0, 0))
+        zi.compress_type = zipfile.ZIP_STORED
+        z.writestr(zi, "application/epub+zip")
+        for name, data in (
+                ("META-INF/container.xml", container),
+                ("OEBPS/content.opf", opf),
+                ("OEBPS/toc.ncx", ncx),
+                ("OEBPS/Styles/style.css",
+                 'body { margin: 1em; }\n.x { background: url("../Images/cover.png"); }\n'),
+                ("OEBPS/Text/ch 01.xhtml", ch1),
+                ("OEBPS/Text/ch02.xhtml", ch2),
+                ("OEBPS/Text/ch03.xhtml", ch3),
+                ("OEBPS/extra/orphan.css", "p { color: #333; }\n"),
+                ("OEBPS/Images/cover.png", PNG_BYTES),
+                ("OEBPS/Images/orphan.png", PNG_BYTES),
+                ("OEBPS/Images/big pic.png", PNG_BYTES)):
+            z.writestr(name, data)
+    return path
+
+
+def _build_remote_epub(path):
+    """最小 EPUB3：正文引用远程图片、CSS 引用远程字体（验证 remote-resources 标注）"""
+    opf = '''<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id" xml:lang="en">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:uuid:12345678-1234-4234-8234-123456789abc</dc:identifier>
+    <dc:title>Remote</dc:title>
+    <dc:language>en</dc:language>
+    <meta property="dcterms:modified">2020-01-01T00:00:00Z</meta>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="css" href="Styles/a.css" media-type="text/css"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>
+'''
+    nav = '''<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><meta charset="utf-8"/><title>Contents</title></head>
+<body><nav epub:type="toc" id="toc"><ol><li><a href="Text/ch1.xhtml">One</a></li></ol></nav></body>
+</html>
+'''
+    ch1 = '''<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+<head><meta charset="utf-8"/><title>One</title><link rel="stylesheet" type="text/css" href="../Styles/a.css"/></head>
+<body><p>Hello</p><img src="https://example.com/a.png" alt="x"/></body>
+</html>
+'''
+    container = '''<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+'''
+    with zipfile.ZipFile(path, "w") as z:
+        zi = zipfile.ZipInfo("mimetype", date_time=(2020, 1, 1, 0, 0, 0))
+        zi.compress_type = zipfile.ZIP_STORED
+        z.writestr(zi, "application/epub+zip")
+        for name, data in (("META-INF/container.xml", container),
+                           ("OEBPS/content.opf", opf), ("OEBPS/nav.xhtml", nav),
+                           ("OEBPS/Text/ch1.xhtml", ch1),
+                           ("OEBPS/Styles/a.css",
+                            "@font-face{font-family:x;src:url(https://example.com/a.woff);}\n")):
+            z.writestr(name, data)
+    return path
+
+
+def _epubcheck_available():
+    import glob as _glob
+    hits = sorted(_glob.glob(os.path.join(ROOT, "_research", "epubcheck",
+                                         "epubcheck-*", "epubcheck.jar")))
+    return hits[-1] if (hits and E.find_java()) else None
+
+
+def _assert_epubcheck_clean(out, label):
+    jar = _epubcheck_available()
+    if not jar:
+        return
+    old = os.environ.get("EPUBCHECK_JAR")
+    os.environ["EPUBCHECK_JAR"] = jar
+    try:
+        issues = E.run_epubcheck(out)
+    finally:
+        if old is None:
+            os.environ.pop("EPUBCHECK_JAR", None)
+        else:
+            os.environ["EPUBCHECK_JAR"] = old
+    bad = [i["text"] for i in issues if i["level"] in ("error", "warn")]
+    check(not bad, "%s EPUBCheck 复核 0 error 0 warn：%s" % (label, bad[:2]))
+
+
+def test_standardize(tmp):
+    print("[43] EPUB 3 标准化（校验页 / CLI 共用的引擎能力）")
+
+    # ---- A. EPUB2 → EPUB3：版本 / nav / guide / 正文文档头 / 封面 / 会话编辑保留 ----
+    s = E.Session(os.path.join(FIX, "book2.epub"))
+    plan = s.standardize_plan()
+    check(plan["needed"] and not plan["blocked"], "EPUB2 需要标准化")
+    eq((plan["from"], plan["to"]), ("2.0", "3.0"), "标准化目标 3.0")
+    keys = {i["key"] for i in plan["items"]}
+    check({"version", "nav_create", "guide", "xhtml", "orphan"} <= keys,
+          "计划覆盖版本/新建 nav/guide 迁移/正文文档/补登记（%s）" % sorted(keys))
+    eq(plan["warnings"], [], "标准书没有额外警告")
+
+    s.rename("1.1", "第一章 改名后的初见")          # 会话内的编辑必须保留
+    depth = s.undo_depth
+    res = s.standardize()
+    check(res["changed"] and len(res["changes"]) == len(plan["items"]),
+          "standardize 执行了计划里的各项")
+    eq(s.undo_depth, depth + 1, "整批标准化只占一步撤销")
+    eq((s.book.version, s.book.nav_path), ("3.0", "OEBPS/nav.xhtml"),
+       "会话内版本与 nav 路径已更新")
+    plan2 = s.standardize_plan()
+    check(not plan2["needed"] and plan2["total"] == 0,
+          "标准化后计划为空（幂等，%s）" % [i["label"] for i in plan2["items"]])
+    again = s.standardize()
+    check(not again["changed"], "已是标准结构时不再改动")
+    eq(s.undo_depth, depth + 1, "无需改动时不占撤销步")
+    check(s.dirty, "标准化后会话标记为已修改")
+
+    out2 = os.path.join(tmp, "std-book2.epub")
+    rep = s.export(out2)
+    assert_no_errors(rep["issues"], "标准化 book2 自检")
+    check(not [i for i in rep["issues"] if i["level"] == "warn"],
+          "标准化 book2 自检无警告：%s" % [i["text"] for i in rep["issues"] if i["level"] == "warn"])
+    files, _infos = read_zip(out2)
+    assert_xml_ok(files, "标准化 book2")
+    opf = text_of(files, "OEBPS/content.opf")
+    check('version="3.0"' in opf, "OPF 写成 3.0")
+    check("dcterms:modified" in opf, "补了 dcterms:modified")
+    check('properties="cover-image"' in opf and "extra-cover" in opf,
+          "未登记的封面图补登记并标 cover-image")
+    check('properties="nav"' in opf, "manifest 标出 nav")
+    check("<guide" not in opf, "旧式 guide 已迁移移除")
+    check('xml:lang="zh-CN"' in opf, "package 补 xml:lang")
+    check("belongs-to-collection" not in opf, "没有丛书信息时不凭空造集合元数据")
+    nav = text_of(files, "OEBPS/nav.xhtml")
+    check('epub:type="toc"' in nav and 'epub:type="landmarks"' in nav, "nav 含 toc 与 landmarks")
+    check('epub:type="bodymatter"' in nav and "Text/ch01.xhtml" in nav,
+          "landmarks 指向 spine 里的正文")
+    check("xmlns:epub" in nav and 'xml:lang="zh-CN"' in nav and '<meta charset="utf-8"/>' in nav,
+          "nav 文档头规范（命名空间 / lang / charset）")
+    check("第一章 改名后的初见" in nav, "会话内改名保留在 nav 里")
+    ch1 = text_of(files, "OEBPS/Text/ch01.xhtml")
+    check("<!DOCTYPE html>" in ch1 and "XHTML 1.1" not in ch1, "正文 DOCTYPE 改为 HTML5")
+    check('xmlns="http://www.w3.org/1999/xhtml"' in ch1 and "xml:lang" in ch1
+          and "lang=" in ch1, "正文补命名空间与 lang")
+    check('<meta charset="utf-8"/>' in ch1 and "http-equiv" not in ch1,
+          "charset 改为 HTML5 写法")
+    check(ch1.count("<title>") == 1 and "<title></title>" not in ch1, "正文标题存在且非空")
+    check("OEBPS/toc.ncx" in files, "保留 NCX 兼容旧阅读器")
+    _assert_epubcheck_clean(out2, "book2 标准化产物")
+
+    # 撤销 / 重做：版本号、nav 路径、文件全部回滚，且不动用户的改名
+    s.undo()
+    eq((s.book.version, s.book.nav_path), ("2.0", None), "撤销后版本与 nav 路径回滚")
+    check("OEBPS/nav.xhtml" not in s.new_files, "撤销后会话里不再有 nav")
+    check(s.toc[0].children[0].title == "第一章 改名后的初见", "撤销标准化不撤销用户的改名")
+    s.redo()
+    eq((s.book.version, s.book.nav_path), ("3.0", "OEBPS/nav.xhtml"), "重做恢复标准化")
+    check("OEBPS/nav.xhtml" in s.new_files, "重做后 nav 回到会话")
+    s.book.close()
+
+    # 重新打开已标准化的产物：无需再标准化；无改动时不置脏、不占撤销步
+    s_re = E.Session(out2)
+    p_re = s_re.standardize_plan()
+    check(not p_re["needed"], "标准化产物重新打开后无需再标准化（%s）"
+          % [i["label"] for i in p_re["items"]])
+    r_re = s_re.standardize()
+    check(not r_re["changed"] and not s_re.dirty and s_re.undo_depth == 0,
+          "无改动时不置脏、不占撤销步")
+    s_re.book.close()
+
+    # ---- B. 合规 EPUB3 也能标准化（补 lang / charset），且保留原有 landmarks ----
+    s3 = E.Session(os.path.join(FIX, "book3.epub"))
+    plan3 = s3.standardize_plan()
+    keys3 = {i["key"] for i in plan3["items"]}
+    check(plan3["needed"] and "version" not in keys3 and "nav_create" not in keys3,
+          "EPUB3 不升级版本、不重建已有 nav")
+    check({"xhtml", "nav_fix"} <= keys3, "计划识别正文文档头与 nav 文档头规范化")
+    s3.standardize()
+    check(not s3.standardize_plan()["needed"], "book3 标准化后计划为空")
+    out3 = os.path.join(tmp, "std-book3.epub")
+    rep3 = s3.export(out3)
+    assert_no_errors(rep3["issues"], "标准化 book3 自检")
+    files3, _ = read_zip(out3)
+    check('xml:lang="zh-CN"' in text_of(files3, "OEBPS/Text/ch01.xhtml")
+          and '<meta charset="utf-8"/>' in text_of(files3, "OEBPS/Text/ch01.xhtml"),
+          "book3 正文补上 lang 与 charset")
+    nav3 = text_of(files3, "OEBPS/nav.xhtml")
+    check('epub:type="backmatter"' in nav3, "已有 landmarks（backmatter）保留")
+    check('<a epub:type="toc" href="nav.xhtml">' not in nav3,
+          "nav 不在 spine 里时不写自指的 toc landmark（EPUBCheck RSC-011）")
+    _assert_epubcheck_clean(out3, "book3 标准化产物")
+    s3.book.close()
+
+    # ---- C. 「什么毛病都有」的书：一次性全部规范化 ----
+    messy_src = _build_messy_epub(os.path.join(tmp, "messy.epub"))
+    m = E.Session(messy_src)
+    mplan = m.standardize_plan()
+    mkeys = {i["key"] for i in mplan["items"]}
+    expect_keys = {"rename", "version", "meta_attrs", "meta_lang", "meta_empty",
+                   "meta_required", "meta_date", "uuid", "uid", "meta_series",
+                   "meta_legacy", "meta_prefix", "manifest_dup", "href_fix",
+                   "manifest_media", "orphan", "guide", "ncx", "nav_create",
+                   "xhtml", "ids", "props", "spine", "container"}
+    check(expect_keys <= mkeys, "计划识别出全部问题类型（缺：%s）" % sorted(expect_keys - mkeys))
+    eq(mplan["warnings"], [], "messy 计划无额外警告")
+    mres = m.standardize()
+    check(mres["changed"] and mres["renamed_files"] == {
+        "OEBPS/Text/ch 01.xhtml": "OEBPS/Text/ch_01.xhtml",
+        "OEBPS/Images/big pic.png": "OEBPS/Images/big_pic.png"},
+          "含空格文件名被改名并记入报告")
+    check(not m.standardize_plan()["needed"], "messy 标准化后计划为空（幂等）")
+
+    out_m = os.path.join(tmp, "std-messy.epub")
+    mrep = m.export(out_m)
+    check(not [i for i in mrep["issues"] if i["level"] in ("error", "warn")],
+          "messy 产物自检 0 错 0 警：%s"
+          % [i["text"] for i in mrep["issues"] if i["level"] in ("error", "warn")][:3])
+    mfiles, _ = read_zip(out_m)
+    assert_xml_ok(mfiles, "标准化 messy")
+    mopf = text_of(mfiles, "OEBPS/content.opf")
+    check("opf:file-as" not in mopf and "opf:role" not in mopf, "dc 上旧 opf:* 属性已迁移")
+    check('property="file-as"' in mopf and "Zhang San" in mopf,
+          "opf:file-as → meta refines file-as")
+    check('property="role" scheme="marc:relators"' in mopf and ">aut<" in mopf,
+          "opf:role → meta role（marc:relators）")
+    check("<dc:language>zh-CN</dc:language>" in mopf, "语言标签 zh_CN → zh-CN")
+    check("<dc:date>2020-05-01</dc:date>" in mopf, "日期规范为 ISO 8601")
+    check("<dc:publisher" not in mopf and "<dc:subject" not in mopf, "空 dc 元素已清理")
+    check("<dc:title id=\"t1\">" in mopf and "<dc:title id=\"t1\"></dc:title>" not in mopf,
+          "空书名补上默认值")
+    check("urn:uuid:aaaa<" not in mopf and "urn:uuid:" in mopf, "非法 UUID 标识符已改写")
+    check('unique-identifier="isbn"' in mopf, "unique-identifier 指向真实存在的标识符")
+    check('property="belongs-to-collection" id="collection"' in mopf
+          and 'property="collection-type">series<' in mopf
+          and 'property="group-position">2<' in mopf,
+          "calibre 丛书 → belongs-to-collection 标准三件套")
+    check('name="calibre:rating" content="5"' in mopf
+          and 'property="calibre:rating"' not in mopf,
+          "calibre:rating 改为合法的 name/content 写法")
+    check('prefix="vendor: http' in mopf and 'property="vendor:foo">bar<' in mopf,
+          "自定义 property 前缀已声明且 content 属性改为文本")
+    check('property="dcterms:modified">' in mopf
+          and 'content="2020-01-01T00:00:00Z"' not in mopf,
+          "dcterms:modified 改为文本内容并刷新")
+    check('id="gone"' not in mopf and "missing.xhtml" not in mopf, "失效清单条目已移除")
+    check(mopf.count('href="Text/ch02.xhtml"') == 1, "重复登记的 ch02 已合并（1 条）")
+    check('href="Text/ch%2001.xhtml"' not in mopf and 'href="Text/ch_01.xhtml"' in mopf,
+          "改名后 manifest href 同步且顺序正确")
+    check('id="id-1bad"' in mopf, "非法 id（数字开头）已改名")
+    check('properties="svg"' in text_of(mfiles, "OEBPS/content.opf")
+          and 'id="ch2" href="Text/ch02.xhtml" media-type="application/xhtml+xml" properties="scripted"' in mopf,
+          "svg / scripted 属性从正文内容扫描补全")
+    check('id="ch3" href="Text/ch03.xhtml" media-type="application/xhtml+xml"' in mopf
+          and "bogus" not in mopf, "未定义 properties 已清理")
+    check('id="ch3" href="Text/ch03.xhtml" media-type="application/xhtml+xml" properties="mathml"' in mopf,
+          "ch3 的 mathml 属性已从正文内容扫描补全")
+    check('id="extra-orphan"' in mopf and 'id="extra-orphan-2"' in mopf,
+          "未登记文件（css / png）补登记")
+    check('id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"' in mopf,
+          "新建 nav 并登记")
+    check('href="Text/ch_01.xhtml"' in mopf and 'href="Text/ch 01.xhtml"' not in mopf,
+          "manifest 里不再出现旧文件名")
+    check(mopf.count("cover-image") == 1, "cover-image 只标在一个图片条目上（ch3 的错标已清）")
+    check("<guide" not in mopf, "guide 已迁移")
+    sp_ids = spine_ids(mopf)
+    check(set(sp_ids) == {"id-1bad", "ch2", "ch3"} and len(sp_ids) == 3,
+          "spine 清掉悬空 / 重复引用，保留三篇正文（%s）" % sp_ids)
+    check("gone" not in sp_ids and "nope" not in sp_ids, "无效 itemref 已移除")
+    check('idref="ch3" linear="yes"' in mopf, "linear 非法值改为 yes")
+
+    check("OEBPS/Text/ch 01.xhtml" not in mfiles, "ZIP 里不再有含空格的旧条目")
+    check("OEBPS/Text/ch_01.xhtml" in mfiles, "改名后的条目已写入 ZIP")
+    check(mfiles.get("OEBPS/Images/big_pic.png") == PNG_BYTES,
+          "改名的二进制文件按新名字完整复制（字节不变）")
+    check('id="extra-big_pic" href="Images/big_pic.png"' in mopf
+          and "big pic.png" not in mopf, "改名的未登记图片补登记并用新 href")
+    check("OEBPS/nav.xhtml" in mfiles, "生成 nav.xhtml")
+    mnav = text_of(mfiles, "OEBPS/nav.xhtml")
+    check('epub:type="landmarks"' in mnav and "Text/ch_01.xhtml" in mnav
+          and 'epub:type="bodymatter"' in mnav,
+          "guide 的 text → landmarks bodymatter（指向改名后的正文）")
+    check('epub:type="toc" href="Text/ch02.xhtml"' in mnav, "guide 的 toc 保留为 landmarks toc")
+    mch1 = text_of(mfiles, "OEBPS/Text/ch_01.xhtml")
+    check("正文第一段" in mch1 and "带实体" in mch1 and "符号" in mch1,
+          "&nbsp; 实体清洗后正文内容不丢")
+    check("<title>ch_01</title>" in mch1 or "<title>" in mch1 and "<title></title>" not in mch1,
+          "缺 title 的正文补上非空标题")
+    check('xmlns="http://www.w3.org/2000/svg"' in mch1, "内联 SVG 补命名空间")
+    mch2 = text_of(mfiles, "OEBPS/Text/ch02.xhtml")
+    check('href="ch_01.xhtml"' in mch2 and 'href="ch 01.xhtml"' not in mch2,
+          "正文里的链接随改名同步改写")
+    check("<title>旧章</title>" in mch2, "空白 title 用目录标题兜底")
+    check('url("../Images/cover.png")' in mch2, "正文内联样式保留")
+    mch3 = text_of(mfiles, "OEBPS/Text/ch03.xhtml")
+    check("第三章正文，不是目录。" in mch3, "错标 nav 属性的章节正文未被目录覆盖")
+    check('xmlns="http://www.w3.org/1998/Math/MathML"' in mch3, "MathML 补命名空间")
+    mcont = text_of(mfiles, "META-INF/container.xml")
+    check('version="1.0"' in mcont and 'media-type="application/oebps-package+xml"' in mcont,
+          "container.xml 版本与 rootfile 媒体类型已规范")
+    mcss = text_of(mfiles, "OEBPS/Styles/style.css")
+    check('url("../Images/cover.png")' in mcss, "CSS 相对引用保持不变")
+    _assert_epubcheck_clean(out_m, "messy 标准化产物")
+
+    m.undo()
+    out_u = os.path.join(tmp, "std-messy-undo.epub")
+    m.export(out_u)
+    ufiles, _ = read_zip(out_u)
+    check("OEBPS/Text/ch 01.xhtml" in ufiles and "OEBPS/Text/ch_01.xhtml" not in ufiles,
+          "撤销后文件名恢复")
+    check('version="2.0"' in text_of(ufiles, "OEBPS/content.opf"), "撤销后 OPF 恢复 2.0")
+    check("OEBPS/nav.xhtml" not in ufiles, "撤销后不再有新建的 nav")
+    m.redo()
+    eq((m.book.version, m.book.nav_path, m.book.ncx_path),
+       ("3.0", "OEBPS/nav.xhtml", "OEBPS/toc.ncx"), "重做恢复标准化结果")
+    m.book.close()
+
+    # ---- D. 远程资源：补 remote-resources 属性并给出提示 ----
+    remote_src = _build_remote_epub(os.path.join(tmp, "remote.epub"))
+    r = E.Session(remote_src)
+    rres = r.standardize()
+    check(any("远程地址" in w for w in rres["warnings"]), "远程引用给出 warning 提示")
+    ropf = r.book.opf_text
+    check(ropf.count("remote-resources") == 2, "正文与 CSS 的 manifest 项都标 remote-resources")
+    check(not r.standardize_plan()["needed"], "远程资源书标准化后幂等")
+    r.book.close()
+
+    # ---- E. 空目录：阻塞并明确报错，不改会话 ----
+    s_empty = E.Session(os.path.join(FIX, "book3.epub"))
+    s_empty.toc = []
+    pe = s_empty.standardize_plan()
+    check(pe["blocked"] and not pe["needed"] and "目录为空" in pe["reason"],
+          "空目录：计划判为阻塞并说明原因")
+    try:
+        s_empty.standardize()
+        blocked_raised = False
+    except ValueError as exc:
+        blocked_raised = "目录为空" in str(exc)
+    check(blocked_raised, "空目录：standardize 抛中文错误")
+    check(s_empty.undo_depth == 0 and not s_empty.new_files, "阻塞时不留撤销步、不改会话")
+    s_empty.book.close()
+
+
 def main():
     if not os.path.isdir(FIX):
         print("请先运行 make_fixtures.py")
@@ -2610,6 +3056,7 @@ def main():
         test_atomic_replace_retry(tmp)
         test_href_roundtrip(tmp)
         test_review_fixes_3(tmp)
+        test_standardize(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -49,7 +49,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote
 
-__version__ = "1.3.5"
+__version__ = "1.4.0"
 
 MIMETYPE_CONTENT = b"application/epub+zip"
 XHTML11_DOCTYPE = ('<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" '
@@ -351,9 +351,18 @@ def make_volume_pages(toc: List[Node], book: "EpubBook", files: Dict[str, bytes]
                         if name not in taken:
                             break
                     taken.add(name)
-                    files[name] = volume_page_text(
+                    page_data = volume_page_text(
                         n.title, (book.metadata or {}).get("language") or "zh",
                         epub2).encode("utf-8")
+                    if not epub2:
+                        # 导出的卷首页本身就是 EPUB3 规范写法（否则导出后再标准化
+                        # 会把它算成「还有 1 篇文档要规范」，幂等性被打破）
+                        _norm_page, _flags = _std_normalize_xhtml(
+                            page_data, (book.metadata or {}).get("language") or "",
+                            n.title)
+                        if _norm_page is not None:
+                            page_data = _norm_page
+                    files[name] = page_data
                     order.append(name)
                     n.file = name
                     n.anchor = ""      # 目标换成卷首页，旧锚点不能带过去
@@ -1976,12 +1985,25 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
     nav_dir = dirname(nav_path) if nav_path else book.opf_dir
     ncx_dir = dirname(ncx_path)
 
+    def _pending_source(path: str) -> Optional[bytes]:
+        """读取即将写出的文档当前内容：会话内改过的（new_files）优先于原包。
+
+        以前这一步只读 `files`（原包）——会话里对 nav.xhtml 的修改（例如
+        标准化写入的 landmarks）在导出时会被原包旧内容覆盖、丢弃。
+        """
+        if path in new_files:
+            return new_files[path]
+        if path in files:
+            return files[path]
+        return None
+
     # 3) nav
     if nav_path:
-        if report["created_nav"] or nav_path not in files:
+        nav_src = _pending_source(nav_path)
+        if report["created_nav"] or nav_src is None:
             nav_text = build_nav_text(toc, nav_dir, book.metadata.get("title") or "目录")
         else:
-            old = _decode_xml_text(files[nav_path])
+            old = _decode_xml_text(nav_src)
             nav_text = write_nav_text(old, toc, nav_dir, set(files) | set(new_files))
             if nav_text is None:
                 nav_text = build_nav_text(toc, nav_dir, book.metadata.get("title") or "目录")
@@ -1990,8 +2012,9 @@ def export_epub(book: EpubBook, toc: List[Node], removed: List[Dict[str, str]],
             order.append(nav_path)
 
     # 4) ncx
-    if book.ncx_path and ncx_path in files:
-        old_ncx = _decode_xml_text(files[ncx_path])
+    ncx_src = _pending_source(ncx_path)
+    if ncx_src is not None:
+        old_ncx = _decode_xml_text(ncx_src)
         ncx_text = write_ncx_text(old_ncx, toc, ncx_dir) or build_ncx_text(toc, ncx_dir, book.metadata)
     else:
         ncx_text = build_ncx_text(toc, ncx_dir, book.metadata)
@@ -2706,6 +2729,1586 @@ def apply_chapter_text(html: str, text: str) -> Tuple[str, Dict[str, Any]]:
                                 "blocks": len(blocks)}
 
 
+# =========================================================================
+# 8.6 EPUB 3 标准化辅助（校验页「标准化」按钮 / CLI standardize 共用）
+# =========================================================================
+_EPUB3_NS = "http://www.idpf.org/2007/opf"
+_DC_NS = "http://purl.org/dc/elements/1.1/"
+_XHTML_NS = "http://www.w3.org/1999/xhtml"
+_EPUB_OPS_NS = "http://www.idpf.org/2007/ops"
+_SVG_NS = "http://www.w3.org/2000/svg"
+_MATHML_NS = "http://www.w3.org/1998/Math/MathML"
+#: EPUB 3 保留前缀：property / scheme 里用到时不需要在 package 上声明
+_RESERVED_PREFIXES = frozenset(("a11y", "dcterms", "epub", "marc", "media", "onix",
+                                "rendition", "schema", "xsd"))
+_MODIFIED_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_XML_ID_RE = re.compile(r"^[^\W\d][\w.-]*$", re.UNICODE)
+_STD_DC_NAMES = ("title", "creator", "contributor", "publisher", "date",
+                 "description", "subject", "language", "identifier", "source",
+                 "relation", "coverage", "rights", "type", "format")
+#: EPUB 3 定义的 manifest properties（其余 token 会被 EPUBCheck 判 OPF-027 未定义）
+_STD_MANIFEST_PROPS = frozenset(("cover-image", "data-nav", "mathml", "nav",
+                                 "remote-resources", "scripted", "svg"))
+#: guide 的 type → EPUB 3 landmarks 的 epub:type（两者词表不同，必须映射）
+_STD_GUIDE_TO_LANDMARK = {
+    "cover": "cover", "toc": "toc", "text": "bodymatter", "start": "bodymatter",
+    "title-page": "titlepage", "titlepage": "titlepage", "copyright": "copyright-page",
+    "copyright-page": "copyright-page", "acknowledgments": "acknowledgements",
+    "acknowledgements": "acknowledgements", "bibliography": "bibliography",
+    "glossary": "glossary", "index": "index", "loi": "loi", "lot": "lot",
+    "notes": "notes", "preface": "preface", "foreword": "foreword",
+    "dedication": "dedication", "epigraph": "epigraph", "colophon": "colophon",
+    "appendix": "appendix",
+}
+_STD_LANDMARK_LABELS = {
+    "cover": "封面", "toc": "目录", "bodymatter": "正文", "backmatter": "后记",
+    "titlepage": "扉页", "copyright-page": "版权页", "acknowledgements": "致谢",
+    "bibliography": "参考书目", "glossary": "术语表", "index": "索引", "loi": "插图目录",
+    "lot": "表格目录", "notes": "注释", "preface": "前言", "foreword": "前言",
+    "dedication": "献词", "epigraph": "题词", "colophon": "版本记录", "appendix": "附录",
+}
+#: 远程资源引用（CSS 的 url()/@import、标记里的 href/src）
+_REMOTE_REF_RE = re.compile(
+    r"""(?:url\(\s*['"]?|@import\s+['"]?|(?:xlink:)?href\s*=\s*['"]|src\s*=\s*['"])(?:https?:)?//""",
+    re.I)
+
+
+def _std_language(raw: str) -> str:
+    """把 zh_CN / EN-us / zh-Hans-cn 之类的写法规范成 BCP 47 形式；非法返回空串"""
+    tag = re.sub(r"\s+", "", str(raw or "")).replace("_", "-")
+    parts = [p for p in tag.split("-") if p]
+    if not parts or not re.fullmatch(r"[A-Za-z]{2,3}", parts[0]):
+        return ""
+    out = [parts[0].lower()]
+    for p in parts[1:]:
+        if re.fullmatch(r"[A-Za-z]{4}", p):
+            out.append(p.title())
+        elif re.fullmatch(r"[A-Za-z]{2}", p):
+            out.append(p.upper())
+        elif re.fullmatch(r"[A-Za-z0-9]{1,8}", p):
+            out.append(p.lower())
+        else:
+            return ""
+    return "-".join(out)
+
+
+def _std_date(raw: str) -> str:
+    """把常见日期写法（2020年5月1日 / 2020/5/1 / 20200501 / 2020-05）规范成 ISO 8601。
+
+    认不出的返回空串（调用方保留原文，不擅自丢出版日期）。
+    """
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    m = re.fullmatch(r"(\d{4})(?:[-/.](\d{1,2})(?:[-/.](\d{1,2}))?)?", s)
+    if m is None:
+        m = re.fullmatch(r"(\d{4})年(?:\s*(\d{1,2})月(?:\s*(\d{1,2})日)?)?", s)
+    if m is None:
+        m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})", s)
+    if m is None:
+        return ""
+    y, mo, d = m.group(1), m.group(2), m.group(3)
+    if mo is not None and not 1 <= int(mo) <= 12:
+        return ""
+    if d is not None:
+        try:
+            datetime(int(y), int(mo), int(d))
+        except ValueError:
+            return ""
+    out = y
+    if mo is not None:
+        out += "-%02d" % int(mo)
+        if d is not None:
+            out += "-%02d" % int(d)
+    return out
+
+
+def _std_media_type(path: str) -> str:
+    """按扩展名给出 EPUB 3 合法的媒体类型；未知返回空串"""
+    ext = posixpath.splitext(path)[1].lower()
+    if ext == ".ncx":
+        return "application/x-dtbncx+xml"
+    if ext in (".xhtml", ".html", ".htm"):
+        return "application/xhtml+xml"
+    if ext == ".css":
+        return "text/css"
+    return MEDIA_BY_EXT.get(ext) or _MEDIA_TYPES.get(ext) or ""
+
+
+def _std_unique_id(base: str, used: Set[str]) -> str:
+    """生成合法且未被占用的 XML id（NCName：不含冒号、不以数字开头）"""
+    base = re.sub(r"[^\w.-]", "-", base or "").strip(".-")
+    if not base:
+        base = "id"
+    if not _XML_ID_RE.match(base):
+        base = "id-" + base
+    cand = base
+    k = 2
+    while cand in used:
+        cand = "%s-%d" % (base, k)
+        k += 1
+    used.add(cand)
+    return cand
+
+
+def _std_normalize_xhtml(data: bytes, language: str = "", fallback_title: str = "",
+                         force_epub_ns: bool = False, src_path: str = "",
+                         rename_map: Optional[Dict[str, str]] = None,
+                         ) -> Tuple[Optional[bytes], Dict[str, bool]]:
+    """把一篇 XHTML 规范成 EPUB 3（HTML5）文档；无法解析返回 (None, flags)。
+
+    返回 (新字节, 特征)。特征 = 是否内联 svg / mathml / 脚本 / 引用远程资源，
+    供 manifest 的 properties 使用。函数是幂等的：对输出再跑一遍结果不变。
+    只做确定性改写（DOCTYPE、命名空间、lang、charset、title、head/body、
+    svg/math 命名空间），不改正文内容与样式。
+    """
+    flags = {"svg": False, "mathml": False, "scripted": False, "remote": False}
+    text = _decode_xml_text(data)
+    if _strict_parse_error(data) is not None:
+        cleaned = _try_clean_xhtml(data)
+        if cleaned is None:
+            return None, flags
+        text = _decode_xml_text(cleaned)
+    try:
+        doc = parse_xml(text)
+    except Exception:
+        return None, flags
+    html = None
+    for c in doc.children:
+        if c.kind == "element" and local_name(c.name) == "html":
+            html = c
+            break
+    if html is None:
+        return None, flags
+
+    uses_epub = bool(force_epub_ns)
+
+    def scan(n: X) -> None:
+        nonlocal uses_epub
+        ln = local_name(n.name)
+        if n.name.startswith("epub:"):
+            uses_epub = True
+        if ln == "svg":
+            flags["svg"] = True
+        elif ln == "math":
+            flags["mathml"] = True
+        elif ln == "script":
+            flags["scripted"] = True
+        for k, v in n.attrs:
+            if k.startswith("epub:"):
+                uses_epub = True
+            kl = local_name(k).lower()
+            val = (v or "").strip().lower()
+            if (ln in ("img", "audio", "video", "source", "track", "iframe", "embed",
+                       "input", "link", "image", "use")
+                    and kl in ("src", "poster", "href", "data")
+                    and val.startswith(("http://", "https://", "//"))):
+                flags["remote"] = True
+            if kl == "style" and _REMOTE_REF_RE.search(v or ""):
+                flags["remote"] = True
+        for c in n.children:
+            if c.kind == "element":
+                scan(c)
+
+    for c in html.children:
+        if c.kind == "element":
+            scan(c)
+
+    # --- 根元素：命名空间 / lang / epub 前缀 ---
+    if html.get("xmlns") != _XHTML_NS:
+        html.set("xmlns", _XHTML_NS)
+    for c in html.children:
+        if c.kind == "element" and local_name(c.name) == "svg":
+            c.set("xmlns", _SVG_NS)
+        elif c.kind == "element" and local_name(c.name) == "math":
+            c.set("xmlns", _MATHML_NS)
+    want_lang = (_std_language(html.get("xml:lang") or "")
+                 or _std_language(html.get("lang") or "")
+                 or _std_language(language))
+    if want_lang:
+        if (html.get("xml:lang") or "") != want_lang:
+            html.set("xml:lang", want_lang)
+        if (html.get("lang") or "") != want_lang:
+            html.set("lang", want_lang)
+    if uses_epub and html.get("xmlns:epub") != _EPUB_OPS_NS:
+        html.set("xmlns:epub", _EPUB_OPS_NS)
+
+    # --- head / body ---
+    head = first_child(html, "head")
+    body = first_child(html, "body")
+    if body is None:
+        body = el("body")
+        moved = [c for c in list(html.children)
+                 if c.kind == "element" and c is not head and local_name(c.name) != "body"]
+        for c in moved:
+            detach(html, c)
+        for c in moved:
+            body.children.extend([tx("\n  "), c])
+        if moved:
+            body.children.append(tx("\n"))
+        html.children.append(body)
+    if head is None:
+        head = el("head")
+
+    # 标题：优先取正文第一个标题作兜底
+    fallback = (fallback_title or "").strip()
+    if not fallback:
+        for level in range(1, 7):
+            for c in _iter_els(body, "h%d" % level):
+                fallback = text_of(c).strip()
+                if fallback:
+                    break
+            if fallback:
+                break
+    if not fallback:
+        fallback = "未命名"
+
+    # 规范化 head：去掉旧 charset 声明，统一重建为
+    # <head><meta charset="utf-8"/>\n    <title>…</title> + 其余子节点
+    rest: List[X] = []
+    title_node = None
+    for c in head.children:
+        if c.kind == "text":
+            continue                      # head 里的纯空白/杂文本不进 rest
+        if c.kind == "element" and local_name(c.name) == "meta":
+            if (c.get("charset") is not None
+                    or (c.get("http-equiv") or "").strip().lower() == "content-type"):
+                continue
+        if c.kind == "element" and local_name(c.name) == "title":
+            if title_node is None:
+                title_node = c
+            continue
+        rest.append(c)
+    if title_node is None:
+        title_node = el("title", children=[tx(fallback)])
+    elif not text_of(title_node).strip():
+        title_node.children = [tx(fallback)]
+    head.children = [el("meta", {"charset": "utf-8"}), tx("\n    "), title_node]
+    for c in rest:
+        head.children.extend([tx("\n    "), c])
+    head.children.append(tx("\n  "))
+
+    # head 必须是 html 的第一个元素子节点
+    first_el = next((c for c in html.children if c.kind == "element"), None)
+    if first_el is not head:
+        detach(html, head)
+        idx = 0
+        while idx < len(html.children) and html.children[idx].kind == "text":
+            idx += 1
+        html.children.insert(idx, head)
+
+    # 内联 svg / math 补命名空间（整棵树）
+    def fix_ns(n: X) -> None:
+        ln = local_name(n.name)
+        if ln == "svg" and n.get("xmlns") != _SVG_NS:
+            n.set("xmlns", _SVG_NS)
+        elif ln == "math" and n.get("xmlns") != _MATHML_NS:
+            n.set("xmlns", _MATHML_NS)
+        for c in n.children:
+            if c.kind == "element":
+                fix_ns(c)
+
+    for c in html.children:
+        if c.kind == "element":
+            fix_ns(c)
+
+    # 同步改写被重命名文件的引用（href/src/poster/data、style 里的 url()、<style>）
+    if rename_map:
+        base_dir = dirname(src_path)
+
+        def rewrite_refs(n: X) -> None:
+            for pair in n.attrs:
+                kl = local_name(pair[0]).lower()
+                if kl in ("href", "src", "poster", "data"):
+                    newv = _std_map_ref(pair[1], base_dir, rename_map)
+                    if newv is not None:
+                        pair[1] = newv
+                elif kl == "style" and "url(" in (pair[1] or "").lower():
+                    pair[1] = _std_rewrite_css_renames(pair[1], base_dir, rename_map)
+            if local_name(n.name) == "style":
+                for c in n.children:
+                    if c.kind in ("text", "cdata") and "url(" in (c.value or "").lower():
+                        c.value = _std_rewrite_css_renames(c.value, base_dir, rename_map)
+            for c in n.children:
+                if c.kind == "element":
+                    rewrite_refs(c)
+
+        rewrite_refs(html)
+
+    try:
+        out = ('<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n'
+               + serialize_xml(html) + "\n").encode("utf-8")
+    except Exception:
+        return None, flags
+    if _strict_parse_error(out) is not None:
+        return None, flags
+    return out, flags
+
+
+def _std_scan_remote_markup(text: str) -> Tuple[bool, bool]:
+    """扫描 CSS / SVG 文本：返回 (引用远程资源, 含脚本)"""
+    remote = bool(_REMOTE_REF_RE.search(text or ""))
+    scripted = bool(re.search(r"<\s*(?:[A-Za-z_][\w.-]*:)?script\b", text or "", re.I))
+    return remote, scripted
+
+
+_STD_CSS_URL_RE = re.compile(r"""(url\(\s*)(['"]?)([^'")]+)\2(\s*\))""", re.I)
+_STD_CSS_IMPORT_RE = re.compile(r"""(@import\s+)(['"])([^'"]+)\2""", re.I)
+_STD_ATTR_REF_RE = re.compile(r"""(\b(?:xlink:)?href\s*=\s*["'])([^"']+)(["'])""")
+
+
+def _std_map_ref(value: str, base_dir: str, rename_map: Dict[str, str]) -> Optional[str]:
+    """把一个相对引用改写到重命名后的目标；无需改写返回 None。
+
+    重命名只动文件名、不动所在目录，所以目标解析到旧绝对路径后查表，
+    再按引用方所在目录重新求相对路径（锚点 / 查询串原样保留）。
+    """
+    if not value or not rename_map:
+        return None
+    raw = value.strip()
+    if raw.startswith(("#", "data:", "mailto:", "tel:", "javascript:")) or _is_external_href(raw):
+        return None
+    path_part, anchor = split_anchor(raw)
+    query = ""
+    if "?" in path_part:
+        path_part, query = path_part.split("?", 1)
+        query = "?" + query
+    res = resolve_href(base_dir, path_part)
+    if res is None:
+        return None
+    new_abs = rename_map.get(res[0])
+    if not new_abs:
+        return None
+    return (encode_href(relative_path(base_dir, new_abs)) + query
+            + ("#" + anchor if anchor else ""))
+
+
+def _std_rewrite_css_renames(css: str, base_dir: str,
+                             rename_map: Optional[Dict[str, str]]) -> str:
+    """CSS 里的 url() / @import 引用随文件重命名同步改写"""
+    if not rename_map or not css:
+        return css
+
+    def repl_url(m):
+        newv = _std_map_ref(m.group(3), base_dir, rename_map)
+        if newv is None:
+            return m.group(0)
+        return m.group(1) + m.group(2) + newv + m.group(2) + m.group(4)
+
+    def repl_import(m):
+        newv = _std_map_ref(m.group(3), base_dir, rename_map)
+        if newv is None:
+            return m.group(0)
+        return m.group(1) + m.group(2) + newv + m.group(2)
+
+    css = _STD_CSS_URL_RE.sub(repl_url, css)
+    return _STD_CSS_IMPORT_RE.sub(repl_import, css)
+
+
+def _std_rewrite_svg_renames(svg: str, base_dir: str,
+                             rename_map: Optional[Dict[str, str]]) -> str:
+    if not rename_map or not svg:
+        return svg
+
+    def repl(m):
+        newv = _std_map_ref(m.group(2), base_dir, rename_map)
+        if newv is None:
+            return m.group(0)
+        return m.group(1) + newv + m.group(3)
+
+    return _STD_ATTR_REF_RE.sub(repl, svg)
+
+
+def _std_ncx_valid(data: bytes, identifier: str, toc: List[Node]) -> bool:
+    """已有 toc.ncx 是否已合规且与当前书目一致（不合规才重建，保证幂等）"""
+    try:
+        if _strict_parse_error(data) is not None:
+            return False
+        doc = parse_xml(_decode_xml_text(data))
+    except Exception:
+        return False
+    if _find_first(doc, "navMap") is None:
+        return False
+    uid = ""
+    for m in _iter_els(doc, "meta"):
+        if (m.get("name") or "") == "dtb:uid":
+            uid = (m.get("content") or "").strip()
+            break
+    if identifier and uid and uid != identifier:
+        return False
+    # navPoint 基本结构 + playOrder 连续性
+    points = list(_iter_els(doc, "navPoint"))
+    if toc and not points:
+        return False
+    orders: List[int] = []
+    for p in points:
+        if first_child(p, "content") is None or first_child(p, "navLabel") is None:
+            return False
+        try:
+            orders.append(int(p.get("playOrder") or "0"))
+        except ValueError:
+            return False
+    if orders and (min(orders) < 1 or sorted(set(orders)) != list(range(1, max(orders) + 1))):
+        return False
+    return True
+
+
+_STD_LABELS = {
+    "pkg_attrs": "规范化 package 属性（命名空间 / xml:lang / prefix，%d 处）",
+    "meta_attrs": "迁移 / 清理旧式 OPF 属性（opf:file-as / opf:role 等，%d 处）",
+    "meta_required": "补全必填元数据（书名 / 语言 / 标识符，%d 项）",
+    "meta_lang": "规范语言标签为 BCP 47 写法（%d 处）",
+    "meta_empty": "清理空的或失效的元数据元素（%d 处）",
+    "meta_date": "规范出版日期为 ISO 8601（%d 处）",
+    "uuid": "把非法的 urn:uuid 标识符规范为合法 UUID 写法（%d 个）",
+    "meta_legacy": "把旧式 meta 写法迁移为 EPUB 3 写法（%d 处）",
+    "meta_series": "把丛书信息迁移为标准 belongs-to-collection 集合元数据（%d 项）",
+    "modified": "补齐 / 规范 dcterms:modified（UTC 时间）",
+    "uid": "修正 unique-identifier，使其指向存在的 dc:identifier",
+    "meta_prefix": "为自定义 property 前缀补 package prefix 声明（%d 个）",
+    "manifest_missing": "移除指向缺失文件的清单条目（%d 个）",
+    "manifest_dup": "合并重复登记的清单条目（%d 个）",
+    "manifest_media": "修正清单媒体类型（%d 个）",
+    "href_fix": "规范化清单 href 写法为合法 URL（%d 个）",
+    "rename": "重命名文件名含空白的包内文件（EPUBCheck PKG-010，%d 个）并同步全部引用",
+    "orphan": "补登记包内未入清单的文件（%d 个）",
+    "guide": "把旧式 guide 迁移为 nav landmarks（%d 处）",
+    "ids": "规范清单条目 id（非法 / 重复 / 缺失，%d 个）并同步引用",
+    "props": "规范清单 properties（补全 nav / cover-image / svg / mathml / scripted / "
+             "remote-resources，清理未定义属性，%d 处）",
+    "spine": "修正 spine 阅读顺序引用（%d 处）",
+    "nav_create": "新建 nav.xhtml 导航文档（EPUB 3 必需）",
+    "nav_fix": "规范化 nav.xhtml（HTML5 文档头 / 目录 / landmarks）",
+    "ncx": "确保 toc.ncx 兼容目录有效（结构与 UID 一致）",
+    "xhtml": "规范化 %d 篇正文文档（HTML5 DOCTYPE / 命名空间 / lang / charset / title）",
+    "container": "规范化 META-INF/container.xml",
+}
+_STD_SINGLE_LABELS = {
+    "modified": "补齐 / 规范 dcterms:modified（UTC 时间）",
+    "uid": "修正 unique-identifier，使其指向存在的 dc:identifier",
+    "nav_create": "新建 nav.xhtml 导航文档（EPUB 3 必需）",
+    "nav_fix": "规范化 nav.xhtml（HTML5 文档头 / 目录 / landmarks）",
+    "ncx": "确保 toc.ncx 兼容目录有效（结构与 UID 一致）",
+    "container": "规范化 META-INF/container.xml",
+}
+
+
+def _std_label(key: str, count: int, old_version: str = "") -> str:
+    if key == "version":
+        return "package 版本号 %s → 3.0" % (old_version or "2.0")
+    if key in _STD_SINGLE_LABELS:
+        return _STD_SINGLE_LABELS[key]
+    tmpl = _STD_LABELS.get(key)
+    if not tmpl:
+        return "%s ×%d" % (key, count)
+    return tmpl % count if "%d" in tmpl else tmpl
+
+
+def _std_set_landmarks(nav_text: str, nav_path: str,
+                       landmarks: List[Tuple[str, str, str]]) -> str:
+    """在 nav 文档里重建 landmarks 导航（toc 不动）。幂等：旧 landmarks 连同周边空白一起清掉。"""
+    doc = parse_xml(nav_text)
+    html = None
+    for c in doc.children:
+        if c.kind == "element" and local_name(c.name) == "html":
+            html = c
+            break
+    if html is None:
+        return nav_text
+    body = first_child(html, "body")
+    if body is None:
+        return nav_text
+    for nav in list(child_els(body, "nav")):
+        if "landmarks" not in (nav.get_loose("type") or "").split():
+            continue
+        idx = next((i for i, c in enumerate(body.children) if c is nav), -1)
+        if idx < 0:
+            continue
+        # 连带前后空白文本节点一起摘掉，否则每跑一次空白就多一层
+        lo, hi = idx, idx + 1
+        while lo > 0 and body.children[lo - 1].kind == "text" \
+                and not body.children[lo - 1].value.strip():
+            lo -= 1
+        while hi < len(body.children) and body.children[hi].kind == "text" \
+                and not body.children[hi].value.strip():
+            hi += 1
+        del body.children[lo:hi]
+    if not landmarks:
+        return _fix_xml_decl(serialize_xml(doc))
+    ol = el("ol")
+    for ltype, title, href in landmarks:
+        ol.children.extend([
+            tx("\n      "),
+            el("li", children=[
+                el("a", {"epub:type": ltype, "href": href}, [tx(title or ltype)])
+            ]),
+        ])
+    ol.children.append(tx("\n    "))
+    nav_node = el("nav", {"epub:type": "landmarks", "id": "landmarks", "hidden": "hidden"}, [
+        tx("\n    "),
+        el("h2", children=[tx("导览")]),
+        tx("\n    "),
+        ol,
+        tx("\n  "),
+    ])
+    while body.children and body.children[-1].kind == "text" \
+            and not body.children[-1].value.strip():
+        body.children.pop()
+    body.children.extend([tx("\n  "), nav_node, tx("\n")])
+    return _fix_xml_decl(serialize_xml(doc))
+
+
+def _std_build_draft(session: "Session", now: str) -> Dict[str, Any]:
+    """在 OPF DOM 的克隆上执行全部标准化改写（只读会话），返回草稿与变更清单。
+
+    plan（只读）与 standardize（提交）共用这一个函数：「计划说要做」与
+    「实际做了」永远一致。所有改写都先在草稿里完成并自检；失败时调用方
+    不会碰到会话（事务性）。
+    """
+    from collections import OrderedDict
+    book = session.book
+    counts: "OrderedDict[str, int]" = OrderedDict()
+
+    def bump(key: str, n: int = 1) -> None:
+        counts[key] = counts.get(key, 0) + n
+
+    warnings: List[str] = []
+    overrides: Dict[str, bytes] = {}
+    old_version = str(book.version)
+
+    removed_paths = {r.get("path") for r in getattr(session, "removed", []) or [] if r.get("path")}
+
+    # 包内文件名含空白：EPUBCheck 报 PKG-010（互操作警告）。只改文件名、不动目录，
+    # 并同步改写 manifest / nav / NCX / 正文引用里指向旧名字的链接。
+    occupied = [p for p in list(book.order) + list(session.new_files)
+                if p not in removed_paths]
+    taken = set(occupied)
+    path_map: Dict[str, str] = {}
+    # 有 encryption.xml（DRM / 字体混淆）时绝不改文件名：加密条目用旧路径登记，
+    # 改名会让阅读器解不开字体甚至整本打不开。
+    if "META-INF/encryption.xml" in book.infos:
+        if any(re.search(r"\s", p) for p in occupied if not p.startswith("META-INF/")):
+            warnings.append("检测到 META-INF/encryption.xml（DRM / 字体混淆），"
+                            "已跳过含空白文件名的重命名，以免破坏加密引用")
+    else:
+        for name in sorted(taken):
+            if (name in (book.opf_path, "mimetype") or name.startswith("META-INF/")
+                    or name.endswith("/")):
+                continue
+            d, b = posixpath.split(name)
+            if not re.search(r"\s", b):
+                continue
+            nb = re.sub(r"\s+", "_", b)
+            stem, ext = posixpath.splitext(nb)
+            cand = posixpath.join(d, nb) if d else nb
+            k = 2
+            while cand in taken:
+                ncand = "%s-%d%s" % (stem, k, ext)
+                cand = posixpath.join(d, ncand) if d else ncand
+                k += 1
+            taken.add(cand)
+            path_map[name] = cand
+        leftovers = sorted(p for p in taken
+                           if p != "mimetype" and not p.startswith("META-INF/")
+                           and re.search(r"\s", p) and p not in path_map)
+        if leftovers:
+            warnings.append("以下路径含空白但未自动改名（位于目录名或 OPF 路径），"
+                            "EPUBCheck 可能报 PKG-010：%s" % "、".join(leftovers[:3]))
+    if path_map:
+        bump("rename", len(path_map))
+    rev_map = {v: k for k, v in path_map.items()}
+
+    def final_path(p: str) -> str:
+        return path_map.get(p, p)
+
+    def alive_set() -> Set[str]:
+        raw = (set(book.infos) - removed_paths) | set(session.new_files)
+        return {final_path(p) for p in raw} | set(overrides)
+
+    def read_any(path: str) -> bytes:
+        """path 处在「重命名后的最终路径」命名空间；读字节时映射回源路径"""
+        if path in overrides:
+            return overrides[path]
+        src = rev_map.get(path, path)
+        if src in session.new_files:
+            return session.new_files[src]
+        return book.read(src)
+
+    opf_doc = parse_xml(serialize_xml(book.opf_doc))
+    pkg = _find_first(opf_doc, "package")
+    if pkg is None:
+        raise ValueError("OPF 中找不到 package 元素")
+    opf_dir = book.opf_dir
+
+    def pref(tag: str) -> str:
+        return _opf_prefix(pkg, tag) + tag
+
+    # ---------------------------------------------------------------- 1. 版本 / 命名空间
+    if (pkg.get("version") or "") != "3.0":
+        pkg.set("version", "3.0")
+        bump("version")
+    if pkg.get("xmlns") != _EPUB3_NS:
+        pkg.set("xmlns", _EPUB3_NS)
+        bump("pkg_attrs")
+
+    # 目录树的副本：文件路径同样映射到最终路径（给 nav / NCX / spine 排序用）
+    toc_items = clone_toc(session.toc)
+    if path_map:
+        for n in _walk_nodes(toc_items):
+            if n.file and n.file in path_map:
+                n.file = path_map[n.file]
+                n.href_raw = ""
+
+    # ---------------------------------------------------------------- 2. metadata
+    md = first_child(pkg, "metadata")
+    if md is None:
+        md = el(pref("metadata"))
+        md.set("xmlns:dc", _DC_NS)
+        pkg.children.insert(0, md)
+        pkg.children.insert(1, tx("\n  "))
+        bump("meta_required")
+    if md.get("xmlns:dc") != _DC_NS:
+        md.set("xmlns:dc", _DC_NS)
+        bump("meta_attrs")
+    all_ids: Set[str] = {c.get("id") for c in child_els(md) if c.get("id")}
+
+    def add_meta(attrs: Dict[str, str], text: str = "") -> X:
+        node = el(pref("meta"), attrs, [tx(text)] if text != "" else [])
+        _append_md(md, node)
+        return node
+
+    def ensure_dc_id(node: X, base: str) -> str:
+        cid = node.get("id") or ""
+        if not cid or not _XML_ID_RE.match(cid):
+            cid = _std_unique_id(base, all_ids)
+            node.set("id", cid)
+        return cid
+
+    fb_title = (book.metadata.get("title") or "").strip()
+    if not fb_title:
+        fb_title = os.path.splitext(os.path.basename(book.path or ""))[0] or "未命名"
+    fb_lang = _std_language(str(book.metadata.get("language") or "")) or "zh"
+
+    # 2.1 opf:* 旧属性迁移（EPUB3 里 dc:* 只允许 dir/id/xml:lang）
+    for c in list(child_els(md)):
+        ln = local_name(c.name)
+        if ln == "meta" or ln not in _STD_DC_NAMES:
+            continue
+        for pair in list(c.attrs):
+            k, v = pair[0], pair[1]
+            if ":" not in k:
+                continue
+            pfx, local = k.split(":", 1)
+            if pfx != "opf":
+                continue
+            val = (v or "").strip()
+            c.attrs.remove(pair)
+            c.attr_raw = {}
+            if local == "file-as" and ln in ("title", "creator", "contributor") and val:
+                cid = ensure_dc_id(c, "title" if ln == "title" else "creator")
+                if not any((m.get("property") or "") == "file-as"
+                           and (m.get("refines") or "") == "#" + cid
+                           for m in child_els(md, "meta")):
+                    add_meta({"refines": "#" + cid, "property": "file-as"}, val)
+            elif local == "role" and ln in ("creator", "contributor") and val:
+                cid = ensure_dc_id(c, "creator")
+                if not any((m.get("property") or "") == "role"
+                           and (m.get("refines") or "") == "#" + cid
+                           for m in child_els(md, "meta")):
+                    add_meta({"refines": "#" + cid, "property": "role",
+                              "scheme": "marc:relators"}, val)
+            bump("meta_attrs")
+
+    # 2.2 语言标签规范化
+    for c in _dc_children(md, "language"):
+        raw = text_of(c).strip()
+        if not raw:
+            continue
+        want = _std_language(raw) or fb_lang
+        if want != raw:
+            c.children = [tx(want)]
+            bump("meta_lang")
+
+    # 2.3 空的可选 dc 元素（必填三项下一步补值）
+    for c in list(child_els(md)):
+        ln = local_name(c.name)
+        if ln == "meta" or ln not in _STD_DC_NAMES:
+            continue
+        if not text_of(c).strip() and ln not in ("title", "language", "identifier"):
+            detach(md, c)
+            bump("meta_empty")
+
+    # 2.4 必填三项
+    defaults = (("title", fb_title), ("language", fb_lang),
+                ("identifier", "urn:uuid:" + str(uuid.uuid4())))
+    for name, default in defaults:
+        nodes = _dc_children(md, name)
+        nonempty = [n for n in nodes if text_of(n).strip()]
+        if nonempty:
+            for n in nodes:
+                if n not in nonempty:
+                    detach(md, n)
+                    bump("meta_empty")
+            continue
+        if nodes:
+            target = nodes[0]
+            target.children = [tx(default)]
+            for extra in nodes[1:]:
+                detach(md, extra)
+            if not target.get("id") and name in ("title", "identifier"):
+                target.set("id", _std_unique_id("title" if name == "title" else "bookid", all_ids))
+        else:
+            target = el("dc:" + name, children=[tx(default)])
+            if name in ("title", "identifier"):
+                target.set("id", _std_unique_id("title" if name == "title" else "bookid", all_ids))
+            _append_md(md, target)
+        bump("meta_required")
+
+    # 2.5 日期
+    for c in _dc_children(md, "date"):
+        raw = text_of(c).strip()
+        iso = _std_date(raw)
+        if iso and iso != raw:
+            c.children = [tx(iso)]
+            bump("meta_date")
+
+    # 2.5b urn:uuid 写法（EPUBCheck 对非法 UUID 报 OPF-085 警告）
+    for c in _dc_children(md, "identifier"):
+        raw = text_of(c).strip()
+        if not raw.lower().startswith("urn:uuid:"):
+            continue
+        try:
+            canon = "urn:uuid:" + str(uuid.UUID(raw[9:]))
+        except ValueError:
+            # 确定性派生：同一本坏书每次得到同一个新 UUID，不丢"这是同一本书"的语义
+            canon = "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL,
+                                                 "chapflow:identifier:" + raw))
+        if canon != raw:
+            c.children = [tx(canon)]
+            bump("uuid")
+
+    # 2.6 unique-identifier 指向存在的 dc:identifier
+    idents = [c for c in _dc_children(md, "identifier") if text_of(c).strip()]
+    if idents:
+        uid = pkg.get("unique-identifier") or ""
+        target = next((c for c in idents if (c.get("id") or "") == uid), None)
+        if target is None:
+            target = idents[0]
+            bump("uid")
+        tid = target.get("id") or ""
+        if not tid or not _XML_ID_RE.match(tid):
+            tid = _std_unique_id("bookid", all_ids)
+            target.set("id", tid)
+            bump("uid")
+        if pkg.get("unique-identifier") != tid:
+            pkg.set("unique-identifier", tid)
+            bump("uid")
+
+    # 2.7 package xml:lang
+    langs = [text_of(c).strip() for c in _dc_children(md, "language") if text_of(c).strip()]
+    pkg_lang = (pkg.get("xml:lang") or "").strip()
+    if pkg_lang:
+        norm = _std_language(pkg_lang)
+        if norm and norm != pkg_lang:
+            pkg.set("xml:lang", norm)
+            bump("pkg_attrs")
+    elif langs:
+        pkg.set("xml:lang", langs[0])
+        bump("pkg_attrs")
+
+    # 2.8 meta：property/content 写法、calibre 丛书、dcterms:modified
+    series_vals: List[str] = []
+    index_val = ""
+    seen_mod: List[X] = []
+    for m in list(child_els(md, "meta")):
+        prop = (m.get("property") or "").strip()
+        name = (m.get("name") or "").strip()
+        content = m.get("content")
+        val = text_of(m).strip()
+        if prop and content is not None:
+            # <meta property="x" content="y"/> 在 EPUB3 非法：改成文本内容
+            if not val and (content or "").strip():
+                m.children = [tx(content.strip())]
+            m.attrs = [p for p in m.attrs if p[0] != "content"]
+            m.attr_raw = {}
+            bump("meta_legacy")
+            val = text_of(m).strip()
+        key = prop or name
+        if key in ("calibre:series", "calibre:series_index"):
+            data = val or (content or "").strip()
+            if key == "calibre:series_index":
+                index_val = data
+            elif data:
+                series_vals.append(data)
+            detach(md, m)
+            bump("meta_series")
+            continue
+        if key == "calibre:rating":
+            data = val or (content or "").strip()
+            if prop:      # 不带前缀声明的 calibre: 会报 OPF-028；name/content 写法合法且保数据
+                m.attrs = [["name", "calibre:rating"], ["content", data]]
+                m.children = []
+                m.attr_raw = {}
+                bump("meta_legacy")
+            continue
+        if prop == "dcterms:modified":
+            seen_mod.append(m)
+            continue
+        if prop:
+            if not val:
+                detach(md, m)
+                bump("meta_empty")
+            continue
+        if name == "dcterms:modified":
+            data = val or (content or "").strip()
+            m.attrs = [["property", "dcterms:modified"]]
+            m.children = [tx(data)] if data else []
+            m.attr_raw = {}
+            bump("meta_legacy")
+            seen_mod.append(m)
+        # 其余 name/content 元数据（含 meta name="cover"）在 EPUB3 中仍合法，保留
+
+    # 丛书 → belongs-to-collection + collection-type + group-position
+    coll_els = [m for m in child_els(md, "meta")
+                if (m.get("property") or "") == "belongs-to-collection"]
+    series_name = next((v.strip() for v in series_vals if v.strip()), "")
+    if not series_name:
+        series_name = next((text_of(m).strip() for m in coll_els if text_of(m).strip()), "")
+    if series_name:
+        target = next((m for m in coll_els if text_of(m).strip() == series_name), None)
+        if target is None:
+            cid = _std_unique_id("collection", all_ids)
+            target = add_meta({"property": "belongs-to-collection", "id": cid}, series_name)
+            bump("meta_series")
+        cid = (target.get("id") or "").strip()
+        if not cid or not _XML_ID_RE.match(cid):
+            cid = _std_unique_id("collection", all_ids)
+            target.set("id", cid)
+        refs = [m for m in child_els(md, "meta") if (m.get("refines") or "") == "#" + cid]
+        if not any((m.get("property") or "") == "collection-type" for m in refs):
+            add_meta({"refines": "#" + cid, "property": "collection-type"}, "series")
+        if index_val.strip() and not any((m.get("property") or "") == "group-position" for m in refs):
+            add_meta({"refines": "#" + cid, "property": "group-position"}, index_val.strip())
+
+    # dcterms:modified：必须恰好一条且是 UTC 格式
+    keep_mod = None
+    for m in seen_mod:
+        if keep_mod is None and _MODIFIED_RE.match(text_of(m).strip()):
+            keep_mod = m
+    mod_bad = keep_mod is None or len(seen_mod) != 1
+    for m in seen_mod:
+        if m is not keep_mod:
+            detach(md, m)
+    if keep_mod is None:
+        keep_mod = add_meta({"property": "dcterms:modified"}, now)
+    if mod_bad:
+        keep_mod.children = [tx(now)]
+        bump("modified")
+
+    title_now = next((text_of(c).strip() for c in _dc_children(md, "title")
+                      if text_of(c).strip()), "") or fb_title
+    ident_now = next((text_of(c).strip() for c in _dc_children(md, "identifier")
+                      if text_of(c).strip()), "")
+    lang_now = next((text_of(c).strip() for c in _dc_children(md, "language")
+                     if text_of(c).strip()), "") or fb_lang
+    meta_for_build = {"title": title_now, "identifier": ident_now or "urn:uuid:epub-toc-editor",
+                      "language": lang_now}
+
+    # ---------------------------------------------------------------- 3. manifest 结构
+    mf = first_child(pkg, "manifest")
+    if mf is None:
+        mf = el(pref("manifest"))
+        pos = pkg.children.index(md) + 1 if md in pkg.children else 0
+        pkg.children[pos:pos] = [tx("\n  "), mf]
+        bump("manifest_missing")
+
+    def items() -> List[X]:
+        return child_els(mf, "item")
+
+    def resolve_item(it: X) -> Tuple[Optional[str], str]:
+        href = (it.get("href") or "").strip()
+        if not href:
+            return None, "missing"
+        if _is_external_href(href):
+            return None, "external"
+        res = resolve_entry(opf_dir, href, alive_set())
+        if res is not None:
+            return final_path(res[0]), "internal"
+        return None, "missing"
+
+    # 3.1 空 href / 指向缺失文件的条目
+    for it in list(items()):
+        path, kind = resolve_item(it)
+        if kind != "missing":
+            continue
+        _remove_spine_ref(pkg, it.get("id") or "")
+        detach(mf, it)
+        bump("manifest_missing")
+
+    # 3.2 同一文件重复登记 → 合并到首个，spine / 封面标记跟着改
+    by_path: Dict[str, List[X]] = {}
+    for it in items():
+        p, kind = resolve_item(it)
+        if kind == "internal" and p:
+            by_path.setdefault(p, []).append(it)
+    for group in by_path.values():
+        for extra in group[1:]:
+            old_id = extra.get("id") or ""
+            keep_id = group[0].get("id") or ""
+            if old_id and keep_id and old_id != keep_id:
+                sp0 = first_child(pkg, "spine")
+                if sp0 is not None:
+                    for ir in child_els(sp0, "itemref"):
+                        if (ir.get("idref") or "") == old_id:
+                            ir.set("idref", keep_id)
+                for m in child_els(md, "meta"):
+                    if (m.get("name") or "") == "cover" and (m.get("content") or "") == old_id:
+                        m.set("content", keep_id)
+            detach(mf, extra)
+            bump("manifest_dup")
+
+    # 3.3 href 规范化 + 媒体类型修正
+    flags_by_path: Dict[str, Dict[str, bool]] = {}
+    for it in items():
+        p, kind = resolve_item(it)
+        href = it.get("href") or ""
+        if kind == "internal" and p:
+            canon = href_for(relative_path(opf_dir, p))
+            if canon != href:
+                it.set("href", canon)
+                bump("href_fix")
+            mt = _std_media_type(p)
+            if mt and (it.get("media-type") or "") != mt:
+                it.set("media-type", mt)
+                bump("manifest_media")
+        elif kind == "external":
+            if not (it.get("media-type") or "").strip():
+                it.set("media-type", _std_media_type(split_anchor(href)[0]) or "application/octet-stream")
+                bump("manifest_media")
+
+    # 3.4 会话内新建资源 + 包内未登记文件补登记
+    registered: Set[str] = set()
+    for it in items():
+        p, kind = resolve_item(it)
+        if kind == "internal" and p:
+            registered.add(p)
+    for nm in list(getattr(session, "new_manifest", []) or []):
+        p = nm.get("path") or ""
+        if not p:
+            continue
+        fp = final_path(p)
+        if fp in registered or fp not in alive_set():
+            continue
+        mt = nm.get("media_type") or _std_media_type(fp) or "application/octet-stream"
+        _ensure_manifest_item(pkg, nm.get("id") or "item",
+                              href_for(relative_path(opf_dir, fp)), mt,
+                              nm.get("properties") or "")
+        registered.add(fp)
+        bump("orphan")
+    special = {book.opf_path, "mimetype"}
+    candidates: List[str] = list(book.order)
+    for n in list(session.new_files):
+        if n not in candidates:
+            candidates.append(n)
+    unknown_orphans: List[str] = []
+    for name in candidates:
+        fp = final_path(name)
+        if (fp in special or fp in registered or name.startswith("META-INF/")
+                or name.endswith("/") or name in removed_paths or fp not in alive_set()):
+            continue
+        mt = _std_media_type(fp)
+        if not mt:
+            unknown_orphans.append(fp)
+            continue
+        stem = re.sub(r"[^0-9A-Za-z_-]", "-", posixpath.splitext(posixpath.basename(fp))[0])
+        _ensure_manifest_item(pkg, "extra-" + (stem or "item"),
+                              href_for(relative_path(opf_dir, fp)), mt)
+        registered.add(fp)
+        bump("orphan")
+    if unknown_orphans:
+        warnings.append("有 %d 个文件类型无法识别、未登记到清单：%s"
+                        % (len(unknown_orphans), "、".join(unknown_orphans[:5])))
+
+    # ---------------------------------------------------------------- 4. guide → landmarks
+    guide_refs: List[Tuple[str, str, str]] = []
+    guide_cover_image: Optional[str] = None
+
+    def item_at(path: str) -> Optional[X]:
+        for it in items():
+            p, kind = resolve_item(it)
+            if kind == "internal" and p == path:
+                return it
+        return None
+
+    guide = first_child(pkg, "guide")
+    if guide is not None:
+        for ref in child_els(guide, "reference"):
+            rtype = (ref.get("type") or "").strip().lower()
+            title = (ref.get("title") or "").strip()
+            href = (ref.get("href") or "").strip()
+            if not href or _is_external_href(href):
+                continue
+            res = resolve_entry(opf_dir, href, alive_set())
+            if res is None:
+                continue
+            target, anchor = final_path(res[0]), res[1]
+            it = item_at(target)
+            if it is None:
+                continue
+            mt = it.get("media-type") or ""
+            if rtype == "cover" and mt.startswith("image/"):
+                guide_cover_image = guide_cover_image or target
+                continue
+            if mt not in ("application/xhtml+xml", "image/svg+xml"):
+                continue
+            ltype = _STD_GUIDE_TO_LANDMARK.get(rtype, "")
+            if not ltype:
+                continue
+            guide_refs.append((ltype, title, target + ("#" + anchor if anchor else "")))
+        detach(pkg, guide)
+        bump("guide")
+
+    # ---------------------------------------------------------------- 5. NCX
+    ncx_item = next((it for it in items()
+                     if (it.get("media-type") or "") == "application/x-dtbncx+xml"), None)
+    ncx_path = (final_path(book.ncx_path)
+                if (book.ncx_path and final_path(book.ncx_path) in alive_set()) else None)
+    if ncx_path is None and ncx_item is not None:
+        p, kind = resolve_item(ncx_item)
+        if kind == "internal":
+            ncx_path = p
+    if ncx_path is None:
+        base_ncx = book.ncx_path or (posixpath.join(opf_dir, "toc.ncx") if opf_dir else "toc.ncx")
+        ncx_path = base_ncx
+        k = 2
+        while ncx_path in alive_set():
+            ncx_path = posixpath.join(dirname(base_ncx), "toc-%d.ncx" % k)
+            k += 1
+    ncx_item_now = item_at(ncx_path)
+    ncx_bytes = None
+    if ncx_path in alive_set():
+        try:
+            ncx_bytes = read_any(ncx_path)
+        except Exception:
+            ncx_bytes = None
+    ncx_ok = ncx_bytes is not None and _std_ncx_valid(ncx_bytes, ident_now, toc_items)
+    if not ncx_ok:
+        ncx_text = build_ncx_text(toc_items, dirname(ncx_path), meta_for_build)
+        overrides[ncx_path] = _fix_xml_decl(ncx_text).encode("utf-8")
+        bump("ncx")
+    if ncx_item_now is None:
+        mid = _std_unique_id("ncx", {it.get("id") or "" for it in items()})
+        _ensure_manifest_item(pkg, mid, href_for(relative_path(opf_dir, ncx_path)),
+                              "application/x-dtbncx+xml")
+        if ncx_ok:
+            bump("ncx")
+
+    # ---------------------------------------------------------------- 6. nav 文档
+    def _has_toc_nav(path: str) -> bool:
+        try:
+            return _find_toc_nav(parse_xml(_decode_xml_text(read_any(path)))) is not None
+        except Exception:
+            return False
+
+    nav_item = None
+    nav_path = None
+    sp_existing = first_child(pkg, "spine")
+    spine_idrefs = ({ir.get("idref") for ir in child_els(sp_existing, "itemref")}
+                    if sp_existing is not None else set())
+    # 带 nav 属性的条目要核实确实是导航文档：不然「给章节错标了 nav 属性」的书
+    # 会被整章改写成目录（丢正文）。先看内容里有没有 toc nav、文件名像不像 nav、
+    # 是否不在 spine 里；都不是就当错误属性剥掉，另建真正的 nav。
+    for it in [x for x in items() if "nav" in (x.get("properties") or "").split()]:
+        p, kind = resolve_item(it)
+        if kind != "internal" or not p:
+            continue
+        base = posixpath.basename(p).lower()
+        if (base in ("nav.xhtml", "nav.html") or _has_toc_nav(p)
+                or (it.get("id") or "") not in spine_idrefs):
+            nav_item = it
+            nav_path = p
+            break
+    if nav_item is None:
+        for it in items():
+            p, kind = resolve_item(it)
+            if (kind == "internal" and p
+                    and (it.get("media-type") or "") == "application/xhtml+xml"
+                    and posixpath.basename(p).lower() in ("nav.xhtml", "nav.html")):
+                nav_item = it
+                nav_path = p
+                break
+    nav_created = False
+    orig_nav: Optional[bytes] = None
+    if nav_item is not None and nav_path:
+        if (nav_item.get("media-type") or "") != "application/xhtml+xml":
+            nav_item.set("media-type", "application/xhtml+xml")
+            bump("manifest_media")
+    else:
+        base_nav = posixpath.join(opf_dir, "nav.xhtml") if opf_dir else "nav.xhtml"
+        nav_path = base_nav
+        k = 2
+        while nav_path in alive_set():
+            nav_path = posixpath.join(dirname(base_nav), "nav-%d.xhtml" % k)
+            k += 1
+        nav_created = True
+        nav_id = _std_unique_id("nav", {it.get("id") or "" for it in items()})
+        nav_item = _ensure_manifest_item(pkg, nav_id,
+                                         href_for(relative_path(opf_dir, nav_path)),
+                                         "application/xhtml+xml", "nav")
+        bump("nav_create")
+    nav_dir = dirname(nav_path)
+    if not nav_created:
+        try:
+            orig_nav = read_any(nav_path)
+        except Exception:
+            orig_nav = None
+    if nav_created or orig_nav is None:
+        base_nav_bytes = build_nav_text(toc_items, nav_dir, title_now).encode("utf-8")
+    else:
+        base_nav_bytes = orig_nav
+    nav_title = next((n.title for n in _walk_nodes(toc_items) if n.file == nav_path), "") or title_now
+    nav_norm, _nav_flags = _std_normalize_xhtml(base_nav_bytes, lang_now, nav_title,
+                                                force_epub_ns=True, src_path=nav_path,
+                                                rename_map=path_map or None)
+    if nav_norm is None:
+        nav_norm, _nav_flags = _std_normalize_xhtml(
+            build_nav_text(toc_items, nav_dir, title_now).encode("utf-8"),
+            lang_now, nav_title, force_epub_ns=True, src_path=nav_path,
+            rename_map=path_map or None)
+    if nav_norm is None:
+        nav_norm = build_nav_text(toc_items, nav_dir, title_now).encode("utf-8")
+    nav_text = _decode_xml_text(nav_norm)
+    try:
+        rewritten = write_nav_text(nav_text, toc_items, nav_dir, alive_set())
+    except Exception:
+        rewritten = None
+    if rewritten is not None:
+        nav_text = rewritten
+
+    # ---------------------------------------------------------------- 7. 正文文档规范化 + 内容特征
+    for it in items():
+        p, kind = resolve_item(it)
+        if kind != "internal" or not p or p == nav_path:
+            continue
+        mt = it.get("media-type") or ""
+        if mt == "application/xhtml+xml":
+            try:
+                data = read_any(p)
+            except Exception:
+                continue
+            toc_title = next((n.title for n in _walk_nodes(toc_items) if n.file == p), "")
+            fb = toc_title or posixpath.splitext(posixpath.basename(p))[0] or title_now
+            newb, flags = _std_normalize_xhtml(data, lang_now, fb, src_path=p,
+                                               rename_map=path_map or None)
+            if newb is None:
+                warnings.append("正文无法解析，保持原样：%s" % p)
+                continue
+            flags_by_path[p] = flags
+            if newb != data:
+                overrides[p] = newb
+                bump("xhtml")
+        elif mt in ("text/css", "image/svg+xml"):
+            try:
+                data = read_any(p)
+            except Exception:
+                continue
+            text = _decode_xml_text(data)
+            remote, scripted = _std_scan_remote_markup(text)
+            flags_by_path[p] = {"svg": False, "mathml": False,
+                                "scripted": scripted if mt == "image/svg+xml" else False,
+                                "remote": remote}
+            if path_map:
+                if mt == "text/css":
+                    new_text = _std_rewrite_css_renames(text, dirname(p), path_map)
+                else:
+                    new_text = _std_rewrite_svg_renames(text, dirname(p), path_map)
+                if new_text != text:
+                    overrides[p] = new_text.encode("utf-8")
+
+    # ---------------------------------------------------------------- 8. id 规范化（同步引用）
+    items_now = items()
+    seen_ids: Set[str] = set()
+    occurrence: Dict[str, int] = {}
+    first_new_for_old: Dict[str, str] = {}
+    for it in items_now:
+        old = it.get("id") or ""
+        n = occurrence.get(old, 0) + 1
+        occurrence[old] = n
+        if old and _XML_ID_RE.match(old) and old not in seen_ids:
+            seen_ids.add(old)
+            first_new_for_old.setdefault(old, old)
+            continue
+        if old and _XML_ID_RE.match(old):
+            base = old
+        else:
+            base = re.sub(r"[^\w.-]", "-", old).strip(".-")
+        if not base:
+            p, _k = resolve_item(it)
+            base = posixpath.splitext(posixpath.basename(p))[0] if p else "item"
+        new_id = _std_unique_id(base, seen_ids)
+        if old and n > 1:
+            # 同名 id 的第 n 个条目：spine 里第 n 个引用跟着改
+            sp0 = first_child(pkg, "spine")
+            if sp0 is not None:
+                pos = 0
+                for ir in child_els(sp0, "itemref"):
+                    if (ir.get("idref") or "") == old:
+                        pos += 1
+                        if pos == n:
+                            ir.set("idref", new_id)
+                            break
+        elif old:
+            sp0 = first_child(pkg, "spine")
+            if sp0 is not None:
+                for ir in child_els(sp0, "itemref"):
+                    if (ir.get("idref") or "") == old:
+                        ir.set("idref", new_id)
+            for m in child_els(md, "meta"):
+                if (m.get("name") or "") == "cover" and (m.get("content") or "") == old:
+                    m.set("content", new_id)
+            first_new_for_old.setdefault(old, new_id)
+        if old:
+            for other in items_now:
+                if other is it:
+                    continue
+                for attr in ("fallback", "fallback-style", "media-overlay"):
+                    if (other.get(attr) or "") == old:
+                        other.set(attr, new_id)
+        it.set("id", new_id)
+        bump("ids")
+    for m in child_els(md, "meta"):
+        ref = m.get("refines") or ""
+        if ref.startswith("#") and ref[1:] in first_new_for_old:
+            nid = first_new_for_old[ref[1:]]
+            if nid != ref[1:]:
+                m.set("refines", "#" + nid)
+
+    # ---------------------------------------------------------------- 9. manifest properties
+    nav_item_now = item_at(nav_path)
+    cover_ids: List[str] = []
+    for m in child_els(md, "meta"):
+        if (m.get("name") or "") == "cover":
+            cid = (m.get("content") or "").strip()
+            if cid:
+                cover_ids.append(cid)
+    cover_item: Optional[X] = None
+    for it in items_now:
+        if ("cover-image" in (it.get("properties") or "").split()
+                and (it.get("media-type") or "").startswith("image/")):
+            cover_item = it
+            break
+    if cover_item is None:
+        for cid in cover_ids:
+            it = next((x for x in items_now if x.get("id") == cid), None)
+            if it is not None and (it.get("media-type") or "").startswith("image/"):
+                cover_item = it
+                break
+    if cover_item is None and guide_cover_image:
+        it = item_at(guide_cover_image)
+        if it is not None and (it.get("media-type") or "").startswith("image/"):
+            cover_item = it
+    if cover_item is None:
+        for it in items_now:
+            p, kind = resolve_item(it)
+            if kind == "internal" and (it.get("media-type") or "").startswith("image/"):
+                base_name = (posixpath.basename(p) + " " + (it.get("id") or "")).lower()
+                if "cover" in base_name:
+                    cover_item = it
+                    break
+
+    for it in items_now:
+        kind = resolve_item(it)[1]
+        p, _k = resolve_item(it)
+        props = [x for x in (it.get("properties") or "").split() if x]
+        if it is nav_item_now:
+            if "nav" not in props:
+                props.insert(0, "nav")
+        else:
+            props = [x for x in props if x != "nav"]
+        if it is cover_item:
+            if "cover-image" not in props:
+                props.append("cover-image")
+        else:
+            props = [x for x in props if x != "cover-image"]
+        fl = flags_by_path.get(p) if kind == "internal" and p else None
+        if fl is not None:
+            for token, flag in (("svg", "svg"), ("mathml", "mathml"),
+                                ("scripted", "scripted"), ("remote-resources", "remote")):
+                if fl.get(flag) and token not in props:
+                    props.append(token)
+        if kind == "external" and "remote-resources" not in props:
+            props.append("remote-resources")
+        dedup: List[str] = []
+        for x in props:
+            # 只保留 EPUB 3 定义的清单属性；未定义的 token（"bogus" 之类）EPUBCheck 判 OPF-027
+            if x in _STD_MANIFEST_PROPS and x not in dedup:
+                dedup.append(x)
+        new_props = " ".join(dedup)
+        if new_props != (it.get("properties") or ""):
+            if new_props:
+                it.set("properties", new_props)
+            else:
+                it.attrs = [a for a in it.attrs if a[0] != "properties"]
+            bump("props")
+        if kind == "internal" and fl is not None and fl.get("remote"):
+            # 只做提示，不阻断：remote-resources 已标注，但部分上下文 EPUB3 仍不允许远程引用
+            pass
+
+    # ---------------------------------------------------------------- 10. spine
+    sp = first_child(pkg, "spine")
+    if sp is None:
+        sp = el(pref("spine"))
+        pos = pkg.children.index(mf) + 1 if mf in pkg.children else len(pkg.children)
+        pkg.children[pos:pos] = [tx("\n  "), sp]
+        bump("spine")
+    valid_ids: Dict[str, X] = {}
+    for it in items_now:
+        if (it.get("media-type") or "") in ("application/xhtml+xml", "image/svg+xml"):
+            valid_ids[it.get("id") or ""] = it
+    seen_ref: Set[str] = set()
+    for ir in list(child_els(sp, "itemref")):
+        idref = ir.get("idref") or ""
+        if idref not in valid_ids or idref in seen_ref:
+            detach(sp, ir)
+            bump("spine")
+            continue
+        seen_ref.add(idref)
+        lin = ir.get("linear")
+        if lin is not None and lin not in ("yes", "no"):
+            ir.set("linear", "yes")
+            bump("spine")
+    if not child_els(sp, "itemref"):
+        for it in items_now:
+            if it is nav_item_now or (it.get("id") or "") not in valid_ids:
+                continue
+            sp.children.extend([tx("\n    "),
+                                el(pref("itemref"), {"idref": it.get("id") or ""})])
+            seen_ref.add(it.get("id") or "")
+            bump("spine")
+        if not child_els(sp, "itemref"):
+            for it in items_now:
+                if (it.get("id") or "") in valid_ids:
+                    sp.children.extend([tx("\n    "),
+                                        el(pref("itemref"), {"idref": it.get("id") or ""})])
+                    seen_ref.add(it.get("id") or "")
+                    bump("spine")
+        if child_els(sp, "itemref"):
+            sp.children.append(tx("\n  "))
+    ppd = sp.get("page-progression-direction")
+    if ppd is not None and ppd not in ("ltr", "rtl", "default"):
+        sp.attrs = [a for a in sp.attrs if a[0] != "page-progression-direction"]
+        bump("spine")
+    ncx_final = next((it for it in items_now
+                      if (it.get("media-type") or "") == "application/x-dtbncx+xml"
+                      and (it.get("id") or "")), None)
+    if ncx_final is not None and sp.get("toc") != ncx_final.get("id"):
+        sp.set("toc", ncx_final.get("id"))
+        bump("spine")
+
+    # ---------------------------------------------------------------- 11. refines 失效 + 前缀声明
+    md_ids = {c.get("id") for c in child_els(md) if c.get("id")}
+    for m in list(child_els(md, "meta")):
+        ref = m.get("refines") or ""
+        if ref.startswith("#") and ref[1:] not in md_ids:
+            detach(md, m)
+            bump("meta_empty")
+    used_pfx = set()
+    for c in child_els(md):
+        if local_name(c.name) != "meta":
+            continue
+        for attr in ("property", "scheme"):
+            v = (c.get(attr) or "").strip()
+            if ":" in v:
+                pfx = v.split(":", 1)[0]
+                if pfx and pfx not in _RESERVED_PREFIXES:
+                    used_pfx.add(pfx)
+    if used_pfx:
+        existing = pkg.get("prefix") or ""
+        declared = set(re.findall(r"(?:^|\s)([A-Za-z_][\w.-]*):\s", existing + " "))
+        missing = sorted(p for p in used_pfx if p not in declared)
+        if missing:
+            existing_norm = " ".join(existing.split()) if existing.strip() else ""
+            add = " ".join("%s: http://example.com/ns/%s" % (p, p) for p in missing)
+            pkg.set("prefix", ((existing_norm + " ") if existing_norm else "") + add)
+            bump("meta_prefix")
+        elif existing != " ".join(existing.split()):
+            pkg.set("prefix", " ".join(existing.split()))
+            bump("pkg_attrs")
+
+    # ---------------------------------------------------------------- 12. landmarks + nav 定稿
+    # landmarks 只能指向 spine 里的文档（否则 EPUBCheck 报 RSC-011）
+    spine_paths: Set[str] = set()
+    for ir in child_els(sp, "itemref"):
+        idref = ir.get("idref") or ""
+        it = next((x for x in items_now if (x.get("id") or "") == idref), None)
+        if it is None:
+            continue
+        p, kind = resolve_item(it)
+        if kind == "internal" and p:
+            spine_paths.add(p)
+    sp_first = None
+    for ir in child_els(sp, "itemref"):
+        idref = ir.get("idref") or ""
+        it = next((x for x in items_now if (x.get("id") or "") == idref), None)
+        if it is None:
+            continue
+        p, kind = resolve_item(it)
+        if kind == "internal" and p and p != nav_path and (it.get("media-type") or "") == "application/xhtml+xml":
+            sp_first = p
+            break
+    cover_page = None
+    for ltype, _title, target in guide_refs:
+        if ltype == "cover":
+            cover_page = split_anchor(target)[0]
+            break
+    if cover_page is None:
+        for it in items_now:
+            if (it.get("media-type") or "") != "application/xhtml+xml":
+                continue
+            p, kind = resolve_item(it)
+            if kind == "internal" and p and p != nav_path:
+                if "cover" in posixpath.basename(p).lower():
+                    cover_page = p
+                    break
+
+    entries_now = alive_set()
+    merged_lm: List[Tuple[str, str, str]] = []
+    seen_types: Set[str] = set()
+    try:
+        ndoc = parse_xml(nav_text)
+        for nav in _iter_els(ndoc, "nav"):
+            if "landmarks" not in (nav.get_loose("type") or "").split():
+                continue
+            for a in _iter_els(nav, "a"):
+                href = a.get("href") or ""
+                ltypes = (a.get_loose("type") or "").split()
+                if not href or not ltypes or _is_external_href(href):
+                    continue
+                res = resolve_entry(dirname(nav_path), href, entries_now)
+                if res is None or res[0] not in entries_now or res[0] not in spine_paths:
+                    continue
+                ltype = ltypes[0]
+                if ltype in seen_types:
+                    continue
+                seen_types.add(ltype)
+                merged_lm.append((ltype,
+                                  _norm_title(text_of(a)) or _STD_LANDMARK_LABELS.get(ltype, ltype),
+                                  href))
+    except Exception:
+        pass
+
+    def rel_href(target: str) -> str:
+        path, anchor = split_anchor(target)
+        h = href_for(relative_path(dirname(nav_path), path))
+        return h + ("#" + anchor if anchor else "")
+
+    for ltype, title, target in guide_refs:
+        if ltype in seen_types:
+            continue
+        if split_anchor(target)[0] not in spine_paths:
+            continue
+        seen_types.add(ltype)
+        merged_lm.append((ltype, title or _STD_LANDMARK_LABELS.get(ltype, ltype),
+                          rel_href(target)))
+    if "toc" not in seen_types and nav_path in spine_paths:
+        seen_types.add("toc")
+        merged_lm.append(("toc", _STD_LANDMARK_LABELS["toc"], rel_href(nav_path)))
+    if "bodymatter" not in seen_types and sp_first:
+        seen_types.add("bodymatter")
+        merged_lm.append(("bodymatter", _STD_LANDMARK_LABELS["bodymatter"],
+                          rel_href(sp_first)))
+    if "cover" not in seen_types and cover_page and cover_page in spine_paths:
+        seen_types.add("cover")
+        merged_lm.append(("cover", _STD_LANDMARK_LABELS["cover"], rel_href(cover_page)))
+
+    nav_final_text = _std_set_landmarks(nav_text, nav_path, merged_lm)
+    nav_final_bytes = _fix_xml_decl(nav_final_text).encode("utf-8")
+    if nav_created:
+        overrides[nav_path] = nav_final_bytes
+    elif orig_nav is not None and nav_final_bytes != orig_nav:
+        overrides[nav_path] = nav_final_bytes
+        bump("nav_fix")
+
+    # 有资源引用远程地址：提示用户（remote-resources 已标注，但部分上下文仍不被允许）
+    remote_items = [p for p, fl in flags_by_path.items() if fl.get("remote")]
+    if remote_items:
+        warnings.append("有 %d 个资源引用了远程地址（已标注 remote-resources，"
+                        "部分上下文仍不被 EPUB 3 允许，请自行确认）：%s"
+                        % (len(remote_items), "、".join(remote_items[:3])))
+
+    # ---------------------------------------------------------------- 13. 至少一篇正文
+    blocked_reason = ""
+    if not toc_items:
+        blocked_reason = "目录为空，无法生成有效的 nav.xhtml（至少需要一项；请先添加章节）"
+        warnings.append(blocked_reason)
+        blocked = True
+    elif not child_els(sp, "itemref"):
+        blocked_reason = "没有可放入 spine 的正文文档（XHTML / SVG），无法标准化为 EPUB 3"
+        warnings.append(blocked_reason)
+        blocked = True
+    else:
+        blocked = False
+
+    # ---------------------------------------------------------------- 14. container.xml
+    try:
+        cdata = (read_any("META-INF/container.xml")
+                 if "META-INF/container.xml" in alive_set() else None)
+    except Exception:
+        cdata = None
+    if cdata is not None:
+        try:
+            cdoc = parse_xml(_decode_xml_text(cdata))
+            cont = _find_first(cdoc, "container")
+            cchanged = False
+            if cont is not None:
+                if cont.get("version") != "1.0":
+                    cont.set("version", "1.0")
+                    cchanged = True
+                if cont.get("xmlns") != "urn:oasis:names:tc:opendocument:xmlns:container":
+                    cont.set("xmlns", "urn:oasis:names:tc:opendocument:xmlns:container")
+                    cchanged = True
+                rootfiles = list(_iter_els(cont, "rootfile"))
+                found_rf = False
+                for rf in rootfiles:
+                    if (rf.get("full-path") or "") == book.opf_path:
+                        found_rf = True
+                        if (rf.get("media-type") or "") != "application/oebps-package+xml":
+                            rf.set("media-type", "application/oebps-package+xml")
+                            cchanged = True
+                if not found_rf:
+                    cont.children.append(el("rootfile", {
+                        "full-path": book.opf_path,
+                        "media-type": "application/oebps-package+xml"}))
+                    cchanged = True
+            if cchanged:
+                out_c = ('<?xml version="1.0" encoding="utf-8"?>\n'
+                         + serialize_xml(cont) + "\n").encode("utf-8")
+                if out_c != cdata:
+                    overrides["META-INF/container.xml"] = out_c
+                    bump("container")
+        except Exception:
+            warnings.append("META-INF/container.xml 无法解析，保持原样")
+
+    items_out = [{"key": k, "label": _std_label(k, v, old_version), "count": v}
+                 for k, v in counts.items()]
+    # 被改名的条目即使内容不用改写（图片、字体等二进制），也必须以新文件名
+    # 出现在草稿里：提交后旧 ZIP 条目会被移除，新文件名没有字节就成了缺文件。
+    for _old_p, _new_p in path_map.items():
+        if _new_p not in overrides:
+            try:
+                overrides[_new_p] = read_any(_new_p)
+            except Exception:
+                pass
+    return {
+        "opf_doc": opf_doc, "pkg": pkg, "files": overrides,
+        "nav_path": nav_path, "ncx_path": ncx_path,
+        "path_map": dict(path_map),
+        "items": items_out, "warnings": warnings, "blocked": blocked,
+        "blocked_reason": blocked_reason,
+        "from": old_version, "to": "3.0",
+    }
+
+
 class Session:
     """一次打开 → 多次编辑 → 导出 的会话"""
 
@@ -2767,16 +4370,23 @@ class Session:
     def _snapshot(self) -> Tuple[Any, ...]:
         return (clone_toc(self.toc), copy.deepcopy(self.removed),
                 dict(self.new_files), copy.deepcopy(self.new_manifest),
-                list(self.spine_append), self.book.opf_text)
+                list(self.spine_append), self.book.opf_text,
+                self.book.version, self.book.nav_path, self.book.ncx_path)
 
     def _restore(self, snap: Tuple[Any, ...]) -> None:
         self.invalidate_counts()            # 撤销/重做后目录可能整个换掉
         (self.toc, self.removed, self.new_files,
-         self.new_manifest, self.spine_append, opf_text) = snap
+         self.new_manifest, self.spine_append, opf_text,
+         version, nav_path, ncx_path) = snap
         self._sync_pending()
         self.book.opf_text = opf_text
         self.book.opf_doc = parse_xml(opf_text)
         self.book.pkg = _find_first(self.book.opf_doc, "package")
+        # 标准化会改版本号 / nav / NCX 路径：撤销时必须一起回滚，否则撤销后
+        # 包仍是 3.0 或还指着撤销后才不存在的 nav.xhtml。
+        self.book.version = version
+        self.book.nav_path = nav_path
+        self.book.ncx_path = ncx_path
         self.book.metadata = self.book._read_metadata()
         self.book.manifest = self.book._read_manifest()
         self.book.spine = self.book._read_spine()
@@ -3859,6 +5469,88 @@ class Session:
     def upgrade_to_epub3(self, out_path: str, **kwargs) -> Dict[str, Any]:
         """导出为 EPUB3（不改动当前会话），返回报告"""
         return self.export(out_path, target_version="3.0", touch_modified=True, **kwargs)
+
+    # -- EPUB 3 标准化（校验页「标准化」/ CLI standardize）------------------
+    def standardize_plan(self) -> Dict[str, Any]:
+        """只读：列出把当前书标准化为 EPUB 3 规范要做哪些事。
+
+        与 standardize() 共用同一套草稿改写逻辑（只读副本上执行），
+        所以「计划里列的」与「真正做掉的」一致。
+        """
+        draft = _std_build_draft(self, _iso_now())
+        items = list(draft["items"])
+        blocked = bool(draft.get("blocked"))
+        reason = ""
+        if blocked:
+            reason = draft.get("blocked_reason") or "结构不完整，无法标准化为 EPUB 3"
+            items = []
+        return {"needed": bool(items) and not blocked, "blocked": blocked, "reason": reason,
+                "from": str(self.book.version), "to": "3.0", "items": items,
+                "warnings": list(draft["warnings"]),
+                "total": sum(i["count"] for i in items)}
+
+    def standardize(self) -> Dict[str, Any]:
+        """把当前会话标准化为 EPUB 3 规范（整批改动 = 一步撤销，不写盘）。
+
+        覆盖：package 版本 / 元数据（必填字段、语言标签、日期、旧 opf:* 属性、
+        丛书 belongs-to-collection、dcterms:modified、前缀声明）、manifest
+        （失效项、重复项、媒体类型、href、id、未登记文件、properties）、
+        spine、guide → landmarks、nav.xhtml（新建 / 文档头 / 目录 / landmarks）、
+        toc.ncx、全部 XHTML 文档（HTML5 DOCTYPE / 命名空间 / lang / charset /
+        title / head / body）、container.xml。无法安全处理的保持原样并写 warnings。
+        """
+        draft = _std_build_draft(self, _iso_now())
+        if draft.get("blocked"):
+            raise ValueError(draft.get("blocked_reason") or "结构不完整，无法标准化为 EPUB 3")
+        items = list(draft["items"])
+        path_map = draft.get("path_map") or {}
+        result: Dict[str, Any] = {
+            "from": str(self.book.version), "to": "3.0",
+            "changes": items, "warnings": list(draft["warnings"]),
+            "logs": [], "changed": False,
+            "added_files": sorted(p for p in draft["files"]
+                                  if p not in self.book.infos and p not in self.new_files
+                                  and p not in set(path_map.values())),
+            "renamed_files": dict(path_map),
+        }
+        if not items:
+            return result
+        self.push()
+        book = self.book
+        if path_map:
+            # 文件改名：目录节点 / 会话新文件 / 待删旧条目 / 封面缓存 / 新登记表全部跟着走
+            for n in _walk_nodes(self.toc):
+                if n.file in path_map:
+                    n.file = path_map[n.file]
+                    n.href_raw = ""
+            self.new_files = {path_map.get(k, k): v for k, v in self.new_files.items()}
+            existing_removed = {r.get("path") for r in self.removed}
+            for old_p in path_map:
+                if old_p not in existing_removed:
+                    # 只删 ZIP 旧条目，不带 item_id：manifest 条目已改指向新文件名
+                    self.removed.append({"path": old_p, "item_id": ""})
+            pc = getattr(self, "pending_cover", None)
+            if pc and pc[0] in path_map:
+                self.pending_cover = (path_map[pc[0]], pc[1])
+            self.new_manifest = [dict(m, path=path_map.get(m.get("path"), m.get("path")))
+                                 for m in self.new_manifest]
+        self.new_files.update(draft["files"])
+        book.opf_doc = draft["opf_doc"]
+        book.pkg = draft["pkg"]
+        book.opf_text = serialize_xml(book.opf_doc)
+        book.version = "3.0"
+        book.nav_path = draft["nav_path"]
+        book.ncx_path = draft["ncx_path"]
+        self._sync_pending()
+        book.metadata = book._read_metadata()
+        book.manifest = book._read_manifest()
+        book.spine = book._read_spine()
+        self.touch_structure()
+        self.dirty = True
+        self.log.append("标准化为 EPUB 3：%d 项" % len(items))
+        result["changed"] = True
+        result["logs"] = [it["label"] for it in items]
+        return result
 
     # -- 章节编号 --------------------------------------------------------
     def numbering_plan(self, scope: str = "all", add_missing: bool = False,
@@ -5854,6 +7546,47 @@ def cmd_upgrade(args) -> int:
     return 1 if errors else 0
 
 
+def cmd_standardize(args) -> int:
+    """把任意 EPUB 标准化为 EPUB 3 规范（升级版本 + 规范化全部包元素）"""
+    session = Session(args.epub)
+    plan = session.standardize_plan()
+    print("标准化计划（%s → %s）：%s" % (plan["from"], plan["to"],
+                                       "需要改动" if plan["needed"] else "已是规范结构"))
+    for item in plan["items"]:
+        print("  · %s" % item["label"])
+    for w in plan.get("warnings", []):
+        print("  ! %s" % w)
+    if plan.get("blocked"):
+        print("无法标准化：%s" % (plan.get("reason") or "没有可用的正文文档"))
+        return 1
+    if args.dry_run:
+        return 0
+    if not plan["needed"]:
+        print("无需改动。")
+        return 0
+
+    res = session.standardize()
+    out = args.output or args.epub
+    report = session.export(out)
+    print()
+    print("已标准化（%d 项，一步可撤销）：" % len(res["changes"]))
+    for line in res["logs"]:
+        print("  ✓ %s" % line)
+    for w in res.get("warnings", []):
+        print("  ! %s" % w)
+    print()
+    print("已写入：%s" % out)
+    issues = list(report["issues"])
+    if args.epubcheck:
+        issues.extend(run_epubcheck(out))
+    errors = [i for i in issues if i["level"] == "error"]
+    for it in issues:
+        if it["level"] != "ok":
+            print("%s %s" % ("  ✗" if it["level"] == "error" else "  !", it["text"]))
+    print("自检：%d 个错误 / %d 条提示" % (len(errors), len(issues) - len(errors)))
+    return 1 if errors else 0
+
+
 def cmd_numbering(args) -> int:
     session = Session(args.epub)
     plan = session.numbering_plan(args.scope, add_missing=args.add_missing,
@@ -6045,6 +7778,14 @@ def build_parser() -> argparse.ArgumentParser:
     pu.add_argument("-o", "--output", help="输出文件（默认 原名-EPUB3.epub）")
     pu.add_argument("--epubcheck", action="store_true", help="额外跑 EPUBCheck（需 Java）")
     pu.set_defaults(func=cmd_upgrade)
+
+    ps = sub.add_parser("standardize", aliases=["std"],
+                        help="把书标准化为 EPUB 3 规范（升级版本并规范全部包元素）")
+    ps.add_argument("epub")
+    ps.add_argument("-o", "--output", help="输出文件（默认覆盖原文件）")
+    ps.add_argument("--dry-run", action="store_true", help="只列出标准化计划，不写文件")
+    ps.add_argument("--epubcheck", action="store_true", help="额外跑 EPUBCheck（需 Java）")
+    ps.set_defaults(func=cmd_standardize)
 
     pn = sub.add_parser("numbering", aliases=["renumber"],
                         help="扫描章节编号缺号并可选重排")

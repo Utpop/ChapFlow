@@ -1117,17 +1117,23 @@ class AddChapterDialog(QDialog):
 
 
 class ReportDialog(QDialog):
-    """导出校验报告，可附带一键修复"""
+    """导出校验报告，可附带一键修复 / 标准化为 EPUB 3"""
 
     def __init__(self, session, payload: dict, title: str = "导出校验报告",
-                 parent=None, repair_plan=None, upgrade_plan=None):
+                 parent=None, repair_plan=None, upgrade_plan=None, std_plan=None):
         super().__init__(parent)
         self.session = session
         self.payload = payload
         self.repair_plan = repair_plan or []
         self.upgrade_plan = upgrade_plan or {}
+        #: standardize_plan() 的结果（可选）。校验 / 导出主流程不再提前计算它——
+        #: 那要把整本 XHTML 解析 + 规范化一遍，大书上会拖慢「校验」。没有计划时
+        #: 报告只显示「标准化为 EPUB 3」按钮；点击后由 standardize() 真正执行并
+        #: 在日志里逐项列出改了什么（已符合规范时提示无需改动）。
+        self.std_plan = std_plan or {}
         self.repaired = False
         self.upgrade_requested = False
+        self.standardize_requested = False
         self.setWindowTitle(title)
         self.setMinimumSize(820, 640)
         self.setModal(True)
@@ -1214,6 +1220,44 @@ class ReportDialog(QDialog):
                 up_card.add(row)
             il.insertWidget(0, up_card)   # 放在最前，打开即可看到
 
+        # 标准化卡片：始终放在最前（它是升级 + 全量规范化的超集）
+        std = self.std_plan or {}
+        if std:
+            std_card = Card("标准化为 EPUB 3 规范")
+            std_badge = QLabel("EPUB %s → %s" % (std.get("from") or "?",
+                                                 std.get("to") or "3.0"))
+            std_badge.setObjectName("Badge")
+            std_card.add_header_widget(std_badge)
+
+            def _std_row(icon_name, color, text, is_error=False):
+                row = QWidget()
+                h = QHBoxLayout(row)
+                h.setContentsMargins(0, 0, 0, 0)
+                h.setSpacing(8)
+                ic = QLabel()
+                ic.setPixmap(icons.icon(icon_name, color, 15).pixmap(15, 15))
+                ic.setFixedWidth(18)
+                txt = QLabel(text)
+                txt.setWordWrap(True)
+                if is_error:
+                    txt.setStyleSheet("color:%s;" % COLORS["danger"])
+                h.addWidget(ic, 0, Qt.AlignTop)
+                h.addWidget(txt, 1)
+                std_card.add(row)
+
+            if std.get("blocked"):
+                _std_row("alert", COLORS["danger"],
+                         std.get("reason") or "存在无法自动标准化的结构问题", is_error=True)
+            elif std.get("needed"):
+                for it in std.get("items", []):
+                    _std_row("check-circle", COLORS["accent"], it.get("label", ""))
+            else:
+                _std_row("check-circle", COLORS["accent"],
+                         "全部元素已符合 EPUB 3 规范，无需改动")
+            for w in std.get("warnings", []):
+                _std_row("alert", COLORS["warning"], w)
+            il.insertWidget(0, std_card)
+
         if self.repair_plan:
             fix_card = Card("可以自动修复")
             total = sum(p["count"] for p in self.repair_plan)
@@ -1252,26 +1296,60 @@ class ReportDialog(QDialog):
             "color:%s; font-weight:600;" % (COLORS["accent"] if not err else COLORS["danger"]))
         fl.addWidget(self.conclusion)
         fl.addStretch(1)
-        close = _btn("关闭", "Secondary")
-        close.clicked.connect(self.reject)
-        fl.addWidget(close)
+        std = self.std_plan or {}
+        std_needed = bool(self.std_plan.get("needed"))
+        std_blocked = bool(std.get("blocked"))
         if self.upgrade_plan.get("needed"):
-            up = _btn("升级为 EPUB 3…", "Primary")
+            up = _btn("升级为 EPUB 3…", "Secondary")
             up.setToolTip("另存为 EPUB3 并自动打开；当前文件保持不变")
             up.clicked.connect(self._do_upgrade)
             fl.addWidget(up)
         if self.repair_plan:
             total = sum(p["count"] for p in self.repair_plan)
             fix = _btn("修复 %d 项并重新检查" % total,
-                       "" if self.upgrade_plan.get("needed") else "Primary")
+                       "Primary" if not std_needed else "Secondary")
             fix.setToolTip("修复悬空目录、清单失效与重复、必填元数据、坏 XML 正文、"
                            "未登记文件；修复后可撤销")
             fix.clicked.connect(self._do_repair)
             fl.addWidget(fix)
+        # 标准化按钮固定在「关闭」左侧（校验报告底部的独立入口），始终存在：
+        # 有计划时显示项数并高亮；已是标准结构时仍可点击（会提示无需改动）；
+        # 空目录等阻塞项时置灰并用提示说明原因。
+        if std_needed:
+            std_label = "标准化为 EPUB 3（%d 项）" % len(std.get("items", []))
+            std_kind = "Primary"
+            std_tip = ("把 package / 元数据 / manifest / spine / guide→landmarks / nav.xhtml / "
+                       "toc.ncx / 全部 XHTML 文档 / container.xml 规范为 EPUB 3；"
+                       "整批改动合并为一步可撤销，保存或导出时写入文件")
+        elif std.get("blocked"):
+            std_label = "标准化为 EPUB 3"
+            std_kind = "Secondary"
+            std_tip = ""
+        else:
+            std_label = "标准化为 EPUB 3"
+            std_kind = "Secondary"
+            std_tip = ("把整本书标准化为 EPUB 3 规范（版本 / 元数据 / manifest / spine / "
+                       "nav / NCX / 全部 XHTML 文档）；已符合规范时会提示无需改动；"
+                       "整批改动合并为一步可撤销，保存或导出时写入文件")
+        std_btn = _btn(std_label, std_kind)
+        std_btn.setEnabled(not std_blocked)
+        std_btn.setToolTip((std.get("reason") or std_tip) if std_blocked else std_tip)
+        std_btn.clicked.connect(self._do_standardize)
+        fl.addWidget(std_btn)
+        self.std_btn = std_btn
+        close = _btn("关闭", "Secondary")
+        close.clicked.connect(self.reject)
+        fl.addWidget(close)
+        self.close_btn = close
         root.addWidget(foot)
 
     def _do_upgrade(self) -> None:
         self.upgrade_requested = True
+        self.accept()
+
+    def _do_standardize(self) -> None:
+        """标记请求并关窗；真正的 standardize() 由调用方在后台线程执行"""
+        self.standardize_requested = True
         self.accept()
 
     def _do_repair(self) -> None:
@@ -1294,6 +1372,13 @@ class ReportDialog(QDialog):
         self.payload = {"export": rep, "path": (self.payload or {}).get("path", "")}
         self.repair_plan = list(self.session.repair_plan())
         self.upgrade_plan = {}
+        if self.std_plan:
+            # 只有原本就带了计划（显式传入）才刷新；主流程不传计划，这里不重算，
+            # 避免修复后再卡一次。
+            try:
+                self.std_plan = self.session.standardize_plan()
+            except Exception:
+                self.std_plan = {}
         self.fix_logs = logs
         self._rebuild()
         if not self.repair_plan:

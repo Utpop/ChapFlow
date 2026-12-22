@@ -2,7 +2,7 @@
 
 > 面向对象：接手本项目的 AI agent / 人类维护者。
 > 目标：**读这一份就能安全改代码**，不必先通读 2.3 万行源码。
-> 版本基线：`src/chapflow.py` `__version__ = "1.3.5"`；本文对应 2026-12-05 的代码状态。
+> 版本基线：`src/chapflow.py` `__version__ = "1.4.0"`；本文对应 2026-12-22 的代码状态。
 > 若代码与本文冲突，**以代码与测试为准**，并回来更新本文。
 
 ---
@@ -15,9 +15,9 @@
 | 语言/运行时 | Python 3.9+（本机 3.15.1 验证）；引擎**纯标准库**，界面需 `PySide6-Essentials` |
 | 入口 | GUI：`src/chapflow_gui.py`（或双击 `ChapFlow.bat`）；CLI：`src/chapflow.py` |
 | 核心不变量 | **只重写被改动的内容**：未改条目按原始字节复制，XML 只动目标节点 |
-| 规模 | 引擎 8.4k 行、GUI 8.1k 行、测试 6.2k 行（4 个套件，共 1391 项断言：670 / 422 / 202 / 97，与 README 一致） |
+| 规模 | 引擎 9.6k 行、GUI 8.4k 行、测试 7.1k 行（4 个套件，共 1545 项断言：794 / 452 / 202 / 97，与 README 一致） |
 | 目录 | `src/`（引擎+界面）、`tests/`（4 套件+样本生成）、`docs/`（审查报告）、`assets/`、`tools/`（epubcheck） |
-| 状态 | 四套件全绿；EPUBCheck 5.4.0 复核九条产线均 **0 error 0 warn** |
+| 状态 | 四套件全绿；EPUBCheck 复核各产线（含新增的 EPUB 3 标准化）均 **0 error 0 warn** |
 
 ---
 
@@ -121,8 +121,8 @@
 
 | 套件 | 断言数 | 覆盖 |
 |---|---|---|
-| `run_tests.py` | 670 | 引擎全功能：增删改移、三处同步、TXT/DOCX 导入、合并、校验修复、编号、升级、元数据、IO、href 可逆性 |
-| `test_gui.py` | 422 | 界面串联（离屏）：打开/选择/改名/撤销/移动/搜索/对话框/阅读器/导出/空状态 |
+| `run_tests.py` | 794 | 引擎全功能：增删改移、三处同步、TXT/DOCX 导入、合并、校验修复、编号、升级、EPUB 3 标准化（含「全毛病」样本与 EPUBCheck 复核）、元数据、IO、href 可逆性 |
+| `test_gui.py` | 452 | 界面串联（离屏）：打开/选择/改名/撤销/移动/搜索/对话框/阅读器/导出/空状态/标准化按钮位于「关闭」左侧、无计划也可用 |
 | `test_audit.py` | 202 | 边界与异常：XML 健壮性、路径、回滚、资源释放、TXT 边界、CLI 退出码、图标 |
 | `test_llmseg.py` | 97 | LLM 切分（全走假客户端，**不联网**） |
 
@@ -180,6 +180,9 @@ logs = s.repair()                               # 一次修完，整批一步撤
 s.numbering_plan(scope="all", per_group=False)
 s.renumber(add_missing=True)
 s.upgrade_to_epub3("out3.epub")                 # EPUB2 → EPUB3（另存为）
+plan = s.standardize_plan()                     # 只读：标准化为 EPUB 3 要做哪些事（幂等）
+res = s.standardize()                           # 会话内整批标准化：一步撤销，不写盘
+# 界面唯一入口：校验报告底部独立按钮（固定在「关闭」左侧，不在主工具栏/菜单）；CLI：standardize [--dry-run]
 
 # —— 撤销 ——
 s.can_undo / s.undo() / s.redo() / s.undo_depth     # 上限 100 步
@@ -256,6 +259,18 @@ def my_edit(self, path: str, value: str) -> str:
 
 配套：CLI 加 `cmd_*` 子命令 + `build_parser()` 注册；GUI 加按钮并调该方法；
 测试加进 `run_tests.py` 的一个 `test_*` 并在 `main()` 里调用。
+
+> 标准化（1.4.0）：`_std_build_draft()` 在 OPF 克隆上做全部改写并同时服务
+> `standardize_plan()`（只读）与 `standardize()`（提交）；新规则加在它的步骤里即可，
+> 计划与执行会一起生效。提交时 `push()` 一次；`_snapshot()` 现包含
+> `book.version / nav_path / ncx_path`，撤销/重做会完整回滚版本与 nav 路径。
+> **界面主流程（校验 / 导出 / 保存）不调用 `standardize_plan()`**：它会把整本 XHTML
+> 解析 + 规范化一遍，大书上拖慢校验；报告底部始终有「标准化为 EPUB 3」按钮，点击后
+> 由 `standardize()` 真正执行并给出日志。`ReportDialog(std_plan=...)` 仅显式传入时显示计划卡片。
+>
+> **`Worker.run` 期间禁用自动 GC**（结束后 `gc_restore` 信号交主线程 `_restore_gc` 恢复并
+> `gc.collect()`）：PySide 的 QObject 包装器只能在主线程析构，否则大书标准化时工作线程里
+> 的一次 GC 就会 access violation 崩溃。不要在 worker 线程里 `gc.enable()/collect()`。
 
 ### 5.2 加一条校验规则
 

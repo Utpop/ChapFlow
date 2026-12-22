@@ -317,6 +317,9 @@ def main():
     check(len(sb.toc) == 1, "多选拖拽后根层级干净")
 
     # 老格式（单个 uid 字符串）仍能拖
+    # 上一次 drop 后模型已 reset，旧 _gt 索引失效；重新取一次，
+    # 否则复用悬空 QModelIndex 偶发 access violation（用例自身偶发崩溃）。
+    _gt = _pb.mapFromSource(_mb.index_of(sb.toc[0]))
     _mime4 = _pb.mimeData([_pb.mapFromSource(_mb.index_of(sb.toc[0].children[-1]))])
     check(_pb.dropMimeData(_mime4, _Qt.MoveAction, -1, 0, _gt), "单条拖放仍然可用")
 
@@ -1147,6 +1150,110 @@ def main():
     check(any("升级" in t for t in labels), "报告里有升级按钮（%s）" % "、".join(labels))
     rd3._do_upgrade()
     check(rd3.upgrade_requested, "点击升级会标记请求")
+
+    # 11ab2) 标准化按钮只在校验报告底部：紧贴「关闭」左侧，不在主界面
+    check(not hasattr(win, "btn_standardize"), "主工具栏没有「标准化」按钮")
+    check(not hasattr(win, "act_standardize"), "工具菜单没有「标准化」动作")
+    s_std = CF.Session(os.path.join(FIX, "book2.epub"))
+    RP = s_std.standardize_plan()
+    rd_std = ReportDialog(s_std, {"export": s_std.export(os.devnull, dry_run=True)},
+                          std_plan=RP)
+    std_labels = [b.text() for b in rd_std.findChildren(QPushButton)]
+    check(rd_std.std_btn.text() == "标准化为 EPUB 3（%d 项）" % len(RP["items"])
+          and rd_std.std_btn.text() in std_labels,
+          "校验报告底部有标准化按钮并显示项数（%s / %s）"
+          % (rd_std.std_btn.text(), "、".join(std_labels)))
+    rd_std.show()
+    app.processEvents()
+    _std_geo, _close_geo = rd_std.std_btn.geometry(), rd_std.close_btn.geometry()
+    check(_std_geo.right() < _close_geo.left()
+          and abs(_close_geo.left() - _std_geo.right() - 10) <= 4,
+          "标准化按钮紧挨在「关闭」左侧（std.right=%d, close.left=%d）"
+          % (_std_geo.right(), _close_geo.left()))
+    from PySide6.QtWidgets import QLabel as _QL
+    _texts = [lb.text() for lb in rd_std.findChildren(_QL)]
+    check(any(t == "标准化为 EPUB 3 规范" for t in _texts), "报告里有标准化计划卡片")
+    check(any("package 版本号 2.0 → 3.0" in t for t in _texts), "卡片列出具体标准化项目")
+    rd_std._do_standardize()
+    check(rd_std.standardize_requested, "点击标准化按钮会标记请求")
+    check(not rd_std.upgrade_requested and not rd_std.repaired, "标准化不混用升级 / 修复标志")
+    rd_std.close()
+    rd_std.deleteLater()
+    s_done = CF.Session(os.path.join(FIX, "book3.epub"))
+    s_done.standardize()
+    RP2 = s_done.standardize_plan()
+    rd_none = ReportDialog(s_done, {"export": s_done.export(os.devnull, dry_run=True)},
+                           std_plan=RP2)
+    rd_none.show()
+    app.processEvents()
+    check(rd_none.std_btn.text() == "标准化为 EPUB 3" and rd_none.std_btn.isEnabled(),
+          "已是标准结构时按钮仍在且可点（%s）" % rd_none.std_btn.text())
+    check(rd_none.std_btn.geometry().right() < rd_none.close_btn.geometry().left(),
+          "无需改动时标准化按钮同样在「关闭」左侧")
+    check("无需改动" in rd_none.std_btn.toolTip(), "无需改动时提示会说明")
+    _texts_none = [lb.text() for lb in rd_none.findChildren(_QL)]
+    check(any("无需改动" in t for t in _texts_none), "卡片说明全部元素已符合 EPUB 3 规范")
+    rd_none.close()
+    rd_none.deleteLater()
+    # 空目录阻塞：按钮仍在原位但置灰并说明原因
+    s_blk = CF.Session(os.path.join(FIX, "book3.epub"))
+    s_blk.toc = []
+    rd_blk = ReportDialog(s_blk, {"export": {"issues": []}},
+                          std_plan=s_blk.standardize_plan())
+    check(not rd_blk.std_btn.isEnabled() and "目录为空" in rd_blk.std_btn.toolTip(),
+          "无法标准化时按钮置灰并给出原因（%s）" % rd_blk.std_btn.toolTip())
+    check(rd_blk.std_btn.text() == "标准化为 EPUB 3", "阻塞时按钮文案不显示项数")
+    rd_blk.close()
+    rd_blk.deleteLater()
+    s_blk.book.close()
+    # 主流程（校验 / 导出 / 保存）不预计算标准化计划：按钮仍在原位且可点，不显示计划卡片
+    s_plain = CF.Session(os.path.join(FIX, "book3.epub"))
+
+    def _no_plan():
+        raise AssertionError("报告构造时不应调用 standardize_plan（会拖慢校验）")
+    s_plain.standardize_plan = _no_plan
+    rd_plain = ReportDialog(s_plain, {"export": s_plain.export(os.devnull, dry_run=True)})
+    rd_plain.show()
+    app.processEvents()
+    check(rd_plain.std_btn.text() == "标准化为 EPUB 3" and rd_plain.std_btn.isEnabled(),
+          "未预计算计划时报告仍有可点的「标准化为 EPUB 3」按钮")
+    check(rd_plain.std_btn.geometry().right() < rd_plain.close_btn.geometry().left(),
+          "无计划时按钮同样紧挨「关闭」左侧")
+    _plain_texts = [lb.text() for lb in rd_plain.findChildren(_QL)]
+    check(not any(t == "标准化为 EPUB 3 规范" for t in _plain_texts),
+          "没有计划时不显示计划卡片（校验不等标准化分析）")
+    rd_plain.close()
+    rd_plain.deleteLater()
+    s_plain.book.close()
+    s_done.book.close()
+    s_std.book.close()
+
+    # 11ab3) 报告按钮的落点 standardize_epub：后台执行、只占一步撤销、完成后自动重新校验
+    _session_bak = win.session
+    _s_btn = CF.Session(os.path.join(FIX, "book2.epub"))
+    win.session = _s_btn
+    win.model.set_session(_s_btn)
+    _rechecked = []
+    _orig_validate = win.validate_report
+    win.validate_report = lambda: _rechecked.append(1)
+    try:
+        win.standardize_epub()
+        _ok_std = pump(app, lambda: bool(_rechecked), 15)
+        check(_ok_std, "报告标准化按钮的后台动作执行并触发重新校验")
+        check(_s_btn.book.version == "3.0" and _s_btn.undo_depth == 1,
+              "标准化在会话内生效且只占一步撤销")
+        check(not hasattr(win, "btn_standardize"), "主工具栏仍然没有标准化按钮")
+    finally:
+        win.validate_report = _orig_validate
+        _s_btn.book.close()
+        win.session = _session_bak
+        win.model.set_session(_session_bak)
+    # 等后台线程真正退出并处理完 finished/cleanup 信号，避免用例结束时
+    # QThreadPool 里还有线程在跑、QApplication 收尾时偶发 access violation。
+    from PySide6.QtCore import QThreadPool
+    QThreadPool.globalInstance().waitForDone(8000)
+    for _ in range(8):
+        app.processEvents()
 
     # 11aa) 章节编号对话框
     from ui.dialogs import NumberingDialog

@@ -60,6 +60,7 @@ python src/chapflow.py validate book.epub --epubcheck      # 规范级复核（�
 | 合并书籍 | 支持多本 EPUB 合并：左列为主书与合并后的目录结构树（`merged/bN/`），右列列出待合并书籍，可排序、可移除，行内显示封面、章数与目录来源。合并选项以日常用语呈现（分组 / 翻页顺序 / 修改时间）；含 DRM 的书会被拒绝并说明原因；底部实时给出冲突检查与预计输出体积 |
 | 章节编号 | 扫描缺号、乱序与重复，按目录顺序重排；重排只改数字，不动「章 / 节 / 回」单位（显式指定风格时才统一）；可为无编号章节补号；可仅规范分隔符 |
 | 版本升级 | 将 EPUB2 另存为 EPUB3：改写版本号、补 nav 与 `dcterms:modified`、统一文档头 |
+| 标准化为 EPUB 3 | 校验报告底部的独立「标准化为 EPUB 3」按钮（固定在「关闭」左侧，不在主界面）：整本书升级并规范为 EPUB 3 —— 元数据、manifest、spine、guide→landmarks、nav、NCX、全部 XHTML 文档头、container.xml；整批改动一步撤销，保存或导出时写盘；已是标准结构时提示无需改动，无法标准化时中文报错说明；校验不预先计算标准化计划（不拖慢校验） |
 | 打开速度 | 目录达数百至上千章时仍保持流畅：大书仅展开第一层，并按书记录展开状态；正文预览推迟至界面呈现之后；书籍以 mmap 打开，10 MB 的图文书打开后内存占用基本不增长 |
 | 校验与修复 | 结构校验 + 可选 EPUBCheck；一键修复悬空条目、空大标题、清单失效与重复、重复/缺失编号、必填元数据、悬空封面标记、未登记文件、坏 XML 正文（HTML 实体 / 裸 & / 空元素清洗恢复）；卷的正文页缺失时只摘链接、保留子章；为会被阅读器「吞掉第一章」的大标题自动生成卷标题页（导出时同样自动补齐） |
 | 元数据 | 书名、排序名、作者、语言、标识符、出版方、日期、简介、标签、丛书、评分，并支持替换封面；可只提交要改的字段，未提交的保持原值；清空可选字段会移除元素而不是留空标签 |
@@ -267,6 +268,34 @@ print(llmseg.summarize(stats.get("llm")))   # 模型 deepseek-chat、候选 128�
 
 升级结果另存为新文件，原文件与当前会话不受影响。
 
+### 3.10b EPUB 3 标准化（独立按钮）
+
+「标准化」是校验报告底部的独立按钮，固定在 **「关闭」左侧**（不在主工具栏 / 菜单里）。
+它只出现在报告对话框：校验 / 导出 / 保存 / 升级的报告底部都有，按钮始终显示为
+「标准化为 EPUB 3」。点击后在后台线程执行，完成后自动重新校验：有改动时日志逐条列出变更
+（日志摘要「已标准化为 EPUB 3（N 项）」），已是标准结构时提示无需改动；空目录等无法标准化时
+引擎抛出中文错误并弹窗说明。它不另存文件，而是在当前会话内一次性把整本书规范到 EPUB 3
+（整批改动 = 一步撤销，可 Ctrl+Z），真正写盘仍走「保存」或「导出」。
+
+计划（`Session.standardize_plan()`）只读试算；执行（`Session.standardize()`）与计划共用同一套
+草稿改写逻辑，计划里列的与真正做掉的一致；对产物再跑一次计划为空（幂等）。
+**校验 / 导出主流程不预先计算计划**——它要把整本 XHTML 解析并规范化一遍，大书上会拖慢校验；
+只有显式传入计划时报告才展示计划卡片与项数（CLI `--dry-run`、API、测试）。
+
+| 层面 | 规范内容 |
+|---|---|
+| package | `version="3.0"`、OPF 命名空间、`xml:lang`、`unique-identifier` 指向真实存在的 `dc:identifier`、自定义 `property` 前缀补 `prefix` 声明 |
+| 元数据 | 必填项（书名/语言/标识符）缺失或为空时补默认值；语言标签规范为 BCP 47（`zh_CN`→`zh-CN`）；日期规范为 ISO 8601；清理空/失效元素；`opf:file-as` / `opf:role` / `opf:event` 迁移为 EPUB 3 `meta refines`；`calibre:series(_index)` → `belongs-to-collection` + `collection-type` + `group-position`；`calibre:rating` 与带 `content` 的 `meta property` 改为合法写法；非法 `urn:uuid` 确定性改写为合法 UUID；`dcterms:modified` 补全/刷新为 UTC 格式 |
+| manifest | 移除指向缺失文件的条目、合并重复登记、规范 href 转义、修正媒体类型、重编非法/缺失/重复 id 并同步 spine / refines / cover / fallback 引用、补登记未入清单文件、清理未定义 `properties`、按内容扫描补全 `nav` / `cover-image` / `svg` / `mathml` / `scripted` / `remote-resources`；错标 `nav` 的章节不会被当成目录覆盖，而是剥离错标另建真正的 nav |
+| spine | 去掉悬空与重复 `itemref`、校验 `linear`，缺 spine 或为空时按 manifest/正文补齐顺序 |
+| guide / nav / NCX | `guide` 迁移为 `landmarks`（只指向 spine 内文档，避免 RSC-011）；没有 nav 时新建 `nav.xhtml`（含 toc 与 landmarks）；已有 nav 统一 HTML5 文档头与目录；NCX 缺失、UID 不一致或结构损坏时重建，否则保留原样 |
+| 正文文档 | 全部 XHTML：HTML5 `<!DOCTYPE html>`、`xmlns`、`xmlns:epub`（用到时）、`xml:lang`/`lang`、`<meta charset="utf-8"/>`、必填 `<title>`、缺失的 head/body、内联 SVG / MathML 命名空间；坏 XML（`&nbsp;` 等实体、布尔属性）先清洗再规范化 |
+| 文件与容器 | 文件名含空白时改名（EPUB 3 警告 PKG-010）并同步 manifest / nav / NCX / 正文 / CSS / SVG 的全部引用（存在 `encryption.xml` 时跳过改名以免破坏 DRM/字体混淆）；`container.xml` 版本与 rootfile 媒体类型规范化 |
+| 安全边界 | 无法解析的正文保持原样并在警告里点名，不静默丢内容；目录为空或没有可入 spine 的正文时判为「无法标准化」并说明原因，不改会话、不占撤销步 |
+
+CLI：`python src/chapflow.py standardize 书.epub --dry-run` 查看计划（`--dry-run` 不写盘）；
+去掉 `--dry-run` 即执行并写回（`-o` 可另存），`--epubcheck` 追加 EPUBCheck 复核。
+
 ### 3.11 元数据编辑
 
 `Session.metadata()` 返回当前值，`update_metadata(values, cover_bytes=...)` 写回 OPF，改动进入撤销栈。
@@ -449,8 +478,8 @@ python src/chapflow.py fromtxt  a.txt -o a.epub --llm --llm-model deepseek-chat
 
 ```bash
 python tests/make_fixtures.py    # 生成 EPUB / DOCX / TXT 样本（含脏数据样本）
-python tests/run_tests.py        # 引擎断言 670 项
-python tests/test_gui.py         # 界面断言 419 项（离屏运行）
+python tests/run_tests.py        # 引擎断言 794 项
+python tests/test_gui.py         # 界面断言 452 项（离屏运行）
 python tests/test_llmseg.py      # LLM 切分断言 97 项（全走假客户端，不联网）
 python tests/test_audit.py       # 边界与异常输入断言 202 项
 ```
@@ -489,8 +518,32 @@ chapflow.run_epubcheck("out.epub")     # 需要 Java 11+
 
 ## 7. 版本
 
-当前 **v1.3.5**。版本号见 `src/chapflow.py` 的 `__version__`，
+当前 **v1.4.0**。版本号见 `src/chapflow.py` 的 `__version__`，
 也可通过 `python src/chapflow.py --version` 查看。
+
+### 1.4.0（2026-12-22）
+
+新增「标准化为 EPUB 3」：
+
+- **引擎**：`Session.standardize_plan()`（只读计划）与 `Session.standardize()`（整批一步撤销），
+  在 OPF/内容草稿上一次性规范 package、元数据、manifest、spine、guide→landmarks、nav、NCX、
+  全部 XHTML 文档与 container.xml；文件名含空白时改名并同步所有引用；幂等、可撤销/重做，
+  无法安全处理的项目保留原样并给出警告。
+- **界面**：标准化按钮只在校验报告底部，固定在「关闭」左侧（不在主工具栏 / 菜单）；
+  按钮始终显示「标准化为 EPUB 3」，点击后在后台线程执行并逐条记录变更（已是标准结构时
+  提示无需改动；无法标准化时中文报错说明），完成后自动重新校验。校验 / 导出 / 保存 / 升级的
+  报告都带此按钮。**校验不再预先计算标准化计划**，恢复原有响应速度（大书不再卡住一会）。
+- **CLI**：`standardize`（别名 `std`），支持 `--dry-run`、`-o`、`--epubcheck`。
+- **修复**：会话撤销快照纳入 `book.version / nav_path / ncx_path`，标准化可完整撤销/重做；
+  导出时 nav / NCX 优先读取会话内改动（`new_files`），不再被原包旧内容覆盖；卷标题页
+  在 EPUB 3 导出时即写成规范文档头，重开产物无需再次标准化。
+- **崩溃修复**：工作线程（`Worker.run`）执行期间禁用自动循环 GC，结束后经信号交回主线程
+  恢复并回收——主线程关闭报告对话框后，其 PySide 包装器只能在主线程析构，之前大书点
+  「标准化」会在工作线程分配内存触发 GC 时 access violation 直接崩溃；报告关闭后在主线程
+  `deleteLater()`。
+- **回归**：引擎 794 / 界面 452 / 边界 202 / LLM 97 全绿；GUI 用例断言按钮位于「关闭」
+  左侧（几何位置 + 间距）、已标准仍显示、阻塞置灰、主界面不再有标准化按钮、主流程不预计算计划；
+  book2、book3 与合成「全毛病」样本标准化后 EPUBCheck 复核 0 error 0 warn。
 
 ### 1.3.5（2026-12-05）
 

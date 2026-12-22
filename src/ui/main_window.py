@@ -36,6 +36,7 @@ class WorkerSignals(QObject):
     done = Signal(object)
     fail = Signal(str)
     finished = Signal()
+    gc_restore = Signal(bool)
 
 
 class Worker(QRunnable):
@@ -52,12 +53,32 @@ class Worker(QRunnable):
         self.setAutoDelete(True)
 
     def run(self):  # noqa: D102 - 工作线程入口
+        # 工作线程里禁止自动循环垃圾回收（GC）。
+        # PySide 的 QObject/QWidget 包装器只能在主线程析构：主线程关闭报告对话框后，
+        # 其包装器/闭包可能变成不可达的循环引用；如果恰好由工作线程里的一次内存分配
+        # 触发 GC，就会在错误线程析构 Qt 对象 → access violation（点「标准化」后
+        # 大书必崩、小书偶发）。这里让 GC 只在主线程跑：worker 期间全局关闭，
+        # 结束后通过信号请主线程恢复并回收。
+        import gc
+        was_enabled = gc.isenabled()
+        if was_enabled:
+            gc.disable()
         try:
-            self.signals.done.emit(self._fn())
-        except Exception as exc:  # 统一回主线程提示
-            self.signals.fail.emit(str(exc))
+            try:
+                self.signals.done.emit(self._fn())
+            except Exception as exc:  # 统一回主线程提示
+                self.signals.fail.emit(str(exc))
         finally:
             self.signals.finished.emit()
+            self.signals.gc_restore.emit(was_enabled)
+
+    @staticmethod
+    def restore_gc(was_enabled: bool) -> None:
+        """主线程槽：恢复 worker 期间暂停的 GC，并顺手在主线程做一次回收"""
+        import gc
+        if was_enabled and not gc.isenabled():
+            gc.enable()
+            gc.collect()
 
 
 class MainWindow(QMainWindow):
@@ -1508,7 +1529,13 @@ class MainWindow(QMainWindow):
         w.signals.done.connect(ok)
         w.signals.fail.connect(bad)
         w.signals.finished.connect(cleanup)
+        # 必须是主线程 QObject 的绑定方法：QueuedConnection 才会把恢复 GC 排回主线程
+        w.signals.gc_restore.connect(self._restore_gc)
         QThreadPool.globalInstance().start(w)
+
+    def _restore_gc(self, was_enabled: bool) -> None:
+        """主线程恢复 GC（worker 线程里禁用，见 Worker.run 的说明）"""
+        Worker.restore_gc(was_enabled)
 
     def open_epub(self) -> None:
         from PySide6.QtWidgets import QFileDialog
@@ -1671,14 +1698,19 @@ class MainWindow(QMainWindow):
         if not self.session:
             return
         opts = self._export_options()
-        # 修复按钮覆盖 repair() 能真正修掉的全部项目：目录层、清单层、坏 XML 正文
-        plan = list(self.session.repair_plan())
 
         def job():
             rep = self.session.export(os.devnull, dry_run=True, **opts)
-            return rep
+            # 修复按钮覆盖 repair() 能真正修掉的全部项目：目录层、清单层、坏 XML 正文
+            plan = list(self.session.repair_plan())
+            # 不在这里算标准化计划：standardize_plan 要把整本 XHTML 解析 + 规范化一遍，
+            # 大书上会让「校验」明显变慢。报告里的标准化按钮直接执行 standardize()
+            # （本身会给出完整变更日志与结果），校验保持原来的响应速度。
+            return {"rep": rep, "plan": plan}
 
-        def done(rep):
+        def done(out):
+            rep = out["rep"]
+            plan = out["plan"]
             self._last_issues = rep["issues"]
             err = sum(1 for i in rep["issues"] if i["level"] == "error")
             warn = sum(1 for i in rep["issues"] if i["level"] == "warn")
@@ -1689,13 +1721,44 @@ class MainWindow(QMainWindow):
             dlg = ReportDialog(self.session, {"export": rep}, parent=self,
                                repair_plan=plan, upgrade_plan=up)
             dlg.exec()
-            if dlg.upgrade_requested:
+            standardize_requested = dlg.standardize_requested
+            upgrade_requested = dlg.upgrade_requested
+            repaired = dlg.repaired
+            dlg.deleteLater()      # 在主线程释放对话框，别把销毁拖到后续工作线程的 GC 里
+            if standardize_requested:
+                self.standardize_epub()
+            elif upgrade_requested:
                 self.upgrade_epub()
-            elif dlg.repaired:
+            elif repaired:
                 self._apply_repair()
                 self.validate_report()
 
         self._run(job, done, "正在校验…")
+
+    def standardize_epub(self) -> None:
+        """把当前书标准化为 EPUB 3 规范（整批一步撤销，只改会话；保存/导出时写入）"""
+        if not self.session:
+            return
+
+        def job():
+            return self.session.standardize()
+
+        def done(res):
+            if not res.get("changed"):
+                self._log("标准化", "已是标准 EPUB 3 结构，无需改动", "ok")
+            else:
+                for line in res.get("logs", []):
+                    self._log("标准化", line, "ok")
+                for w in res.get("warnings", []):
+                    self._log("标准化", w, "warn")
+                self._log("标准化", "已标准化为 EPUB %s（%d 项，整批一步可撤销；保存或导出后写入）"
+                          % (res.get("to", "3.0"), len(res.get("changes", []))), "ok")
+                self._refresh_tree(expand_all=True)
+                self._update_dirty()
+            # 规范化后立刻重新校验，把最新状态与剩余问题展示给用户
+            self.validate_report()
+
+        self._run(job, done, "正在标准化为 EPUB 3…")
 
     def upgrade_epub(self) -> None:
         """把 EPUB2 另存为 EPUB3，并载入升级后的文件"""
@@ -1750,8 +1813,7 @@ class MainWindow(QMainWindow):
         opts = self._export_options()
 
         def job():
-            rep = self.session.export(path, **opts)
-            return rep
+            return self.session.export(path, **opts)
 
         def done(rep):
             err = sum(1 for i in rep["issues"] if i["level"] == "error")
