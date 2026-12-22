@@ -560,9 +560,39 @@ def _split_by_rules(blocks: List[Block], rules, size: int,
     if mode == "size":
         return _chunk_blocks(blocks, fallback_title, int(getattr(rules, "size", size) or size))
     if mode == "smart":
-        # DOCX 自带标题层级，不需要「猜哪一行是标题」——按样式切更可靠。
-        # 走到这里说明文档没有任何标题样式，退化为按字数均分（不猜）。
-        return _chunk_blocks(blocks, fallback_title, int(getattr(rules, "size", size) or size))
+        # 用户在「按正文文本规则」里明确选了智能识别，就应与 TXT 走同一套
+        # detect_headings；只按字数均分会把「第一章…」误当成正文一整块。
+        lines = [b.plain if b.kind == "p" else "" for b in blocks]
+        marks, _info = txtconv.detect_headings("\n".join(lines))
+        marked = {i for i, _title in marks}
+        promoted: List[Block] = []
+        for i, b in enumerate(blocks):
+            if i in marked and b.kind == "p" and b.plain:
+                promoted.append(Block("h", level=1, runs=b.runs))
+            else:
+                promoted.append(b)
+        if not any(b.kind == "h" for b in promoted):
+            return _chunk_blocks(blocks, fallback_title, int(getattr(rules, "size", size) or size))
+        chapters: List[Chapter] = []
+        current: Optional[Chapter] = None
+        preface: List[Block] = []
+        for b in promoted:
+            if b.kind == "h":
+                current = Chapter(b.plain or "未命名章节", b.level)
+                chapters.append(current)
+                continue
+            (current.blocks if current is not None else preface).append(b)
+        if any(b.plain for b in preface):
+            kept = [b for b in preface if b.plain or b.kind == "img"]
+            chars = sum(len(b.plain) for b in preface if b.kind == "p")
+            first_seq = txtconv.smart_ordinal(chapters[0].title) if chapters else None
+            if chars >= 20 and ((first_seq is None or first_seq > 1) or chars < 3000):
+                chapters.insert(0, Chapter("前言", 1, kept))
+            elif chapters:
+                chapters[0].blocks = kept + chapters[0].blocks
+            else:
+                chapters.append(Chapter(fallback_title, 1, kept))
+        return chapters or _chunk_blocks(blocks, fallback_title, int(getattr(rules, "size", size) or size))
 
     matcher = txtconv.build_matcher(rules)
     if matcher is None:                  # pragma: no cover - 只有非法规则会走到这里

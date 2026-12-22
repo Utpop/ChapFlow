@@ -2900,12 +2900,18 @@ def _std_normalize_xhtml(data: bytes, language: str = "", fallback_title: str = 
             kl = local_name(k).lower()
             val = (v or "").strip().lower()
             if (ln in ("img", "audio", "video", "source", "track", "iframe", "embed",
-                       "input", "link", "image", "use")
+                       "input", "link", "image", "use", "script", "object")
                     and kl in ("src", "poster", "href", "data")
                     and val.startswith(("http://", "https://", "//"))):
-                flags["remote"] = True
+                    flags["remote"] = True
             if kl == "style" and _REMOTE_REF_RE.search(v or ""):
                 flags["remote"] = True
+        if ln == "style":
+            # <style>@import url(https://…)</style> 没有属性，必须检查文本内容；
+            # 只看标签属性会漏标 remote-resources。
+            for c in n.children:
+                if c.kind in ("text", "cdata") and _REMOTE_REF_RE.search(c.value or ""):
+                    flags["remote"] = True
         for c in n.children:
             if c.kind == "element":
                 scan(c)
@@ -3321,9 +3327,20 @@ def _std_build_draft(session: "Session", now: str) -> Dict[str, Any]:
     def final_path(p: str) -> str:
         return path_map.get(p, p)
 
+    created_paths: Set[str] = set()
+
     def alive_set() -> Set[str]:
         raw = (set(book.infos) - removed_paths) | set(session.new_files)
-        return {final_path(p) for p in raw} | set(overrides)
+        return {final_path(p) for p in raw} | set(overrides) | created_paths
+
+    def lookup_set() -> Set[str]:
+        """解析旧 OPF/href 用：既含改名前的原始条目名，也含改名后的最终名。
+
+        3.2 以前只把最终名交给 resolve_entry，含空格文件被计划改名后，
+        原 manifest 的旧 href 会被误判成缺失并在第一步删掉。
+        """
+        raw = (set(book.infos) - removed_paths) | set(session.new_files)
+        return alive_set() | raw
 
     def read_any(path: str) -> bytes:
         """path 处在「重命名后的最终路径」命名空间；读字节时映射回源路径"""
@@ -3631,8 +3648,9 @@ def _std_build_draft(session: "Session", now: str) -> Dict[str, Any]:
             return None, "missing"
         if _is_external_href(href):
             return None, "external"
-        res = resolve_entry(opf_dir, href, alive_set())
-        if res is not None:
+        entries = lookup_set()
+        res = resolve_entry(opf_dir, href, entries)
+        if res is not None and res[0] in entries:
             return final_path(res[0]), "internal"
         return None, "missing"
 
@@ -3652,9 +3670,16 @@ def _std_build_draft(session: "Session", now: str) -> Dict[str, Any]:
         if kind == "internal" and p:
             by_path.setdefault(p, []).append(it)
     for group in by_path.values():
+        keep = group[0]
+        # 首个条目没写 id / id 非法时，优先继承同组后续条目的合法 id：
+        # spine / refines 原本引用的就是那个 id，直接丢弃会让章节从阅读顺序里消失。
+        if not _XML_ID_RE.match(keep.get("id") or ""):
+            donor = next((x for x in group[1:] if _XML_ID_RE.match(x.get("id") or "")), None)
+            if donor is not None:
+                keep.set("id", donor.get("id") or "")
         for extra in group[1:]:
             old_id = extra.get("id") or ""
-            keep_id = group[0].get("id") or ""
+            keep_id = keep.get("id") or ""
             if old_id and keep_id and old_id != keep_id:
                 sp0 = first_child(pkg, "spine")
                 if sp0 is not None:
@@ -3748,7 +3773,7 @@ def _std_build_draft(session: "Session", now: str) -> Dict[str, Any]:
             href = (ref.get("href") or "").strip()
             if not href or _is_external_href(href):
                 continue
-            res = resolve_entry(opf_dir, href, alive_set())
+            res = resolve_entry(opf_dir, href, lookup_set())
             if res is None:
                 continue
             target, anchor = final_path(res[0]), res[1]
@@ -3851,6 +3876,7 @@ def _std_build_draft(session: "Session", now: str) -> Dict[str, Any]:
             nav_path = posixpath.join(dirname(base_nav), "nav-%d.xhtml" % k)
             k += 1
         nav_created = True
+        created_paths.add(nav_path)
         nav_id = _std_unique_id("nav", {it.get("id") or "" for it in items()})
         nav_item = _ensure_manifest_item(pkg, nav_id,
                                          href_for(relative_path(opf_dir, nav_path)),
@@ -4371,13 +4397,18 @@ class Session:
         return (clone_toc(self.toc), copy.deepcopy(self.removed),
                 dict(self.new_files), copy.deepcopy(self.new_manifest),
                 list(self.spine_append), self.book.opf_text,
-                self.book.version, self.book.nav_path, self.book.ncx_path)
+                self.book.version, self.book.nav_path, self.book.ncx_path,
+                getattr(self, "pending_cover", None))
 
     def _restore(self, snap: Tuple[Any, ...]) -> None:
         self.invalidate_counts()            # 撤销/重做后目录可能整个换掉
         (self.toc, self.removed, self.new_files,
          self.new_manifest, self.spine_append, opf_text,
-         version, nav_path, ncx_path) = snap
+         version, nav_path, ncx_path, pending_cover) = snap
+        if pending_cover is not None:
+            self.pending_cover = pending_cover
+        else:
+            self.__dict__.pop("pending_cover", None)
         self._sync_pending()
         self.book.opf_text = opf_text
         self.book.opf_doc = parse_xml(opf_text)
@@ -5489,19 +5520,19 @@ class Session:
                 "warnings": list(draft["warnings"]),
                 "total": sum(i["count"] for i in items)}
 
-    def standardize(self) -> Dict[str, Any]:
-        """把当前会话标准化为 EPUB 3 规范（整批改动 = 一步撤销，不写盘）。
+    def prepare_standardize(self) -> Dict[str, Any]:
+        """只读阶段：在快照/克隆上完成全部重计算，返回草稿供主线程提交。
 
-        覆盖：package 版本 / 元数据（必填字段、语言标签、日期、旧 opf:* 属性、
-        丛书 belongs-to-collection、dcterms:modified、前缀声明）、manifest
-        （失效项、重复项、媒体类型、href、id、未登记文件、properties）、
-        spine、guide → landmarks、nav.xhtml（新建 / 文档头 / 目录 / landmarks）、
-        toc.ncx、全部 XHTML 文档（HTML5 DOCTYPE / 命名空间 / lang / charset /
-        title / head / body）、container.xml。无法安全处理的保持原样并写 warnings。
+        GUI 必须把这段放到工作线程、把 `_apply_standardize_draft()` 放到主线程：
+        Qt 界面和 Session 状态都不能从工作线程改写。
         """
         draft = _std_build_draft(self, _iso_now())
         if draft.get("blocked"):
             raise ValueError(draft.get("blocked_reason") or "结构不完整，无法标准化为 EPUB 3")
+        return draft
+
+    def _apply_standardize_draft(self, draft: Dict[str, Any]) -> Dict[str, Any]:
+        """提交 `prepare_standardize()` 的草稿（调用方保证在主线程且期间无人改会话）"""
         items = list(draft["items"])
         path_map = draft.get("path_map") or {}
         result: Dict[str, Any] = {
@@ -5551,6 +5582,18 @@ class Session:
         result["changed"] = True
         result["logs"] = [it["label"] for it in items]
         return result
+
+    def standardize(self) -> Dict[str, Any]:
+        """把当前会话标准化为 EPUB 3 规范（整批改动 = 一步撤销，不写盘）。
+
+        覆盖：package 版本 / 元数据（必填字段、语言标签、日期、旧 opf:* 属性、
+        丛书 belongs-to-collection、dcterms:modified、前缀声明）、manifest
+        （失效项、重复项、媒体类型、href、id、未登记文件、properties）、
+        spine、guide → landmarks、nav.xhtml（新建 / 文档头 / 目录 / landmarks）、
+        toc.ncx、全部 XHTML 文档（HTML5 DOCTYPE / 命名空间 / lang / charset /
+        title / head / body）、container.xml。无法安全处理的保持原样并写 warnings。
+        """
+        return self._apply_standardize_draft(self.prepare_standardize())
 
     # -- 章节编号 --------------------------------------------------------
     def numbering_plan(self, scope: str = "all", add_missing: bool = False,

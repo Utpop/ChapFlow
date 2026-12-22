@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 from datetime import datetime
 from typing import List, Optional
 
@@ -46,6 +47,10 @@ class Worker(QRunnable):
     抖动。改用 QThreadPool（Qt 自带、线程复用），任务对象里的信号仍回到主线程。
     """
 
+    _gc_lock = threading.Lock()
+    _gc_active = 0
+    _gc_was_enabled = False
+
     def __init__(self, fn):
         super().__init__()
         self._fn = fn
@@ -60,9 +65,15 @@ class Worker(QRunnable):
         # 大书必崩、小书偶发）。这里让 GC 只在主线程跑：worker 期间全局关闭，
         # 结束后通过信号请主线程恢复并回收。
         import gc
-        was_enabled = gc.isenabled()
-        if was_enabled:
-            gc.disable()
+        # 全局计数：嵌套启动的后台任务（如修复完自动再校验）共享同一次 GC 暂停，
+        # 必须等最后一个 worker 结束后才能在主线程恢复。只按单个 worker 的
+        # was_enabled 恢复会提前打开 GC，或把后一个任务记录的 False 留成永久关闭。
+        with Worker._gc_lock:
+            if Worker._gc_active == 0:
+                Worker._gc_was_enabled = gc.isenabled()
+                if Worker._gc_was_enabled:
+                    gc.disable()
+            Worker._gc_active += 1
         try:
             try:
                 self.signals.done.emit(self._fn())
@@ -70,13 +81,19 @@ class Worker(QRunnable):
                 self.signals.fail.emit(str(exc))
         finally:
             self.signals.finished.emit()
-            self.signals.gc_restore.emit(was_enabled)
+            self.signals.gc_restore.emit(True)
 
     @staticmethod
     def restore_gc(was_enabled: bool) -> None:
-        """主线程槽：恢复 worker 期间暂停的 GC，并顺手在主线程做一次回收"""
+        """主线程槽：最后一个 worker 结束后恢复 GC，并顺手在主线程回收一次"""
         import gc
-        if was_enabled and not gc.isenabled():
+        with Worker._gc_lock:
+            if Worker._gc_active > 0:
+                Worker._gc_active -= 1
+            restore = Worker._gc_active == 0 and Worker._gc_was_enabled
+            if restore:
+                Worker._gc_was_enabled = False
+        if restore and not gc.isenabled():
             gc.enable()
             gc.collect()
 
@@ -1740,10 +1757,14 @@ class MainWindow(QMainWindow):
         if not self.session:
             return
 
-        def job():
-            return self.session.standardize()
+        session = self.session
 
-        def done(res):
+        def job():
+            # 只读计算放工作线程；提交草稿必须回主线程（不让 Qt/会话在后台被改写）
+            return session.prepare_standardize()
+
+        def done(draft):
+            res = session._apply_standardize_draft(draft)
             if not res.get("changed"):
                 self._log("标准化", "已是标准 EPUB 3 结构，无需改动", "ok")
             else:

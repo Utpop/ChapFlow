@@ -14,7 +14,7 @@ import os
 import re
 import sys
 import unicodedata
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # 编码
@@ -302,6 +302,17 @@ _FULLWIDTH_DIGITS = {ord("０") + i: ord("0") + i for i in range(10)}
 #: 行内出现句读 = 散文句而非标题。用于弱信号（N. / (N) / Chapter N）的否决。
 _INNER_PROSE = re.compile(r"[，。！？；…“”「」『』]")
 
+#: 无「第」字的卷标题（卷一 风起 / 第一部 …）与卷边界识别。
+_SMART_ANY_VOLUME_RE = re.compile(
+    r"^\s*(?:第\s*[%s]{1,8}\s*[卷部篇集]|[卷部篇集]\s*[%s]{1,6})"
+    % (_SMART_NUM, _SMART_NUM))
+_SMART_VOLUME_HEAD_RE = re.compile(
+    r"^\s*(?:第\s*[%s]{1,8}\s*[卷部篇集]|[卷部篇集]\s*[%s]{1,6})(?=$|[\s：:、.．·\-—])"
+    % (_SMART_NUM, _SMART_NUM))
+_SMART_CHAPTER_MARK_RE = re.compile(
+    r"(?:第\s*[%s]{1,8}\s*[章回节節話话折幕篇集部卷讲課课]|[卷部篇集]\s*[%s]{1,6})"
+    % (_SMART_NUM, _SMART_NUM))
+
 _SPECIAL_HEAD_RE = re.compile(r"^\s*(?:%s)" % "|".join((
     "序章", "序曲", "楔子", "引子", "前言", "序言", "自序", "后记", "後記",
     "尾声", "尾聲", "终章", "終章", "番外", "外传", "外傳", "特典",
@@ -319,7 +330,7 @@ _SMART_FAMILIES: List[Tuple[str, "re.Pattern[str]"]] = [
                         % (_SMART_NUM, _SPECIAL_ALT))),
     ("卷N篇N", re.compile(r"^\s*(?:[卷部篇集]\s*[%s]{1,6}|第\s*[%s]{1,8}\s*[卷部篇集])"
                          % (_SMART_NUM, _SMART_NUM))),
-    ("N.", re.compile(r"^\s*[0-9]{1,4}\s*[.、．]\s*\S")),
+    ("N.", re.compile(r"^\s*[0-9０-９]{1,4}\s*[.、．]\s*\S")),
     ("(N)", re.compile(r"^\s*[（(]\s*[%s]{1,6}\s*[)）]\s*\S" % _SMART_NUM)),
     ("Chapter N", re.compile(r"(?i)^\s*(?:chapter|chap\.?|ch\.|part|section)\s*[0-9]{1,4}\b")),
     ("第N話", re.compile(r"^\s*第\s*[%s]{1,8}\s*[話话]" % _SMART_NUM)),
@@ -395,13 +406,28 @@ def smart_is_title(line: str) -> bool:
     """
     if not line or len(line) > SMART_MAX_TITLE:
         return False
+    # 「卷一 风起 / 第二部 远行」这类不带「第」字的卷标题也是结构标记。
+    if _SMART_VOLUME_HEAD_RE.match(line):
+        return True
     if re.match(r"^\s*(?:第\s*[%s]{1,8}\s*[章回节節話话折幕篇集部卷讲課课]|%s)"
                 % (_SMART_NUM, _SPECIAL_ALT), line):
         return True
-    if re.match(r"^\s*(?:[0-9]{1,4}\s*[.、．]|[（(]\s*[%s]{1,6}\s*[)）]"
+    if re.match(r"^\s*(?:[0-9０-９]{1,4}\s*[.、．]|[（(]\s*[%s]{1,6}\s*[)）]"
                 r"|(?i:chapter|chap\.?|ch\.|part|section)\s*[0-9])" % _SMART_NUM, line):
         return not _INNER_PROSE.search(line)
     return False
+
+
+def _smart_is_volume_boundary(title: str) -> bool:
+    """纯卷标题（「第二卷 承」）会开启新的章节编号作用域；「第二卷 第一章」不算。
+
+    每遇到一个纯卷标题，后续「第一章…第N章」都从 1 重新开始，不能拿上一卷
+    的序号做去重。卷标题本身仍归入卷骨架单独做单调性过滤。
+    """
+    m = _SMART_ANY_VOLUME_RE.match(title or "")
+    if not m:
+        return False
+    return not _SMART_CHAPTER_MARK_RE.search((title or "")[m.end():])
 
 
 def _smart_skeleton(title: str) -> Tuple[str, str]:
@@ -434,13 +460,20 @@ def _smart_ordinal_lis(marks: List[Tuple[int, str, Optional[int]]]):
       2. 求最长**严格递增**子序列——正文里跳出来一个序号倒挂的行必然被剔除。
     """
     import bisect
-    groups: Dict[Tuple[str, str], List[Tuple[int, Tuple[int, str, Optional[int]]]]] = {}
+    groups: Dict[Tuple[Any, ...], List[Tuple[int, Tuple[int, str, Optional[int]]]]] = {}
     specials: List[Tuple[int, str, Optional[int]]] = []
+    epoch = 0
     for k, m in enumerate(marks):
         if m[2] is None:
             specials.append(m)
             continue
-        groups.setdefault(_smart_skeleton(m[1]), []).append((k, m))
+        skel = _smart_skeleton(m[1])
+        if _smart_is_volume_boundary(m[1]):
+            epoch += 1
+            key = (skel, "volume")
+        else:
+            key = (skel, epoch)
+        groups.setdefault(key, []).append((k, m))
 
     keep_indexes = set()
     for _key, members in groups.items():
@@ -489,10 +522,11 @@ def _smart_split_by(lines: List[str],
         is_special = bool(_SPECIAL_HEAD_RE.match(s))
         # 「序章 / 楔子 / 番外 …」不属于任何编号族，但对**任何**一本有章节的书
         # 它们都是一个独立章节，所以无论用哪条族规则都要带上它们。
-        if rx.match(s) and not is_special:
+        matched = bool(rx.match(s))
+        if matched and not is_special:
             own += 1
             raw.append((i, s, smart_ordinal(s)))
-        elif is_special:
+        elif is_special or _smart_is_volume_boundary(s):
             raw.append((i, s, smart_ordinal(s)))
     marks = _smart_ordinal_lis(raw)
     return [(i, ti) for i, ti, _n in marks], own
@@ -682,9 +716,11 @@ def split_chapters(text: str, fallback_title: str, mode: str = "auto",
     smart_info: Optional[Dict[str, object]] = None
     if rules is not None:
         if rules.mode == "smart":
-            # 智能识别：由 detect_headings 统一裁决，不再需要 matcher
-            mode = "heading"
+            # 智能识别：由 detect_headings 统一裁决；一个标题都没认出时
+            # 不能伪装成显式 heading 去报错，应保留 auto 的字数兜底。
             smart_marks, smart_info = detect_headings(text)
+            if smart_marks or mode not in ("size", "none"):
+                mode = "heading" if smart_marks else "auto"
         elif rules.mode in ("simple", "regex"):
             matcher = build_matcher(rules)
             mode = "heading"
@@ -742,6 +778,7 @@ def split_chapters(text: str, fallback_title: str, mode: str = "auto",
     # 否则一律并入第一章 —— 以前无条件补一个「前言」，
     # 一旦首章标题没被识别出来（例如标题以「！」结尾被误判成正文），
     # 整章正文就会挂到一个凭空出现的「前言」下面，用户完全看不出发生了什么。
+    lead_paras: List[str] = []
     if marks and marks[0][0] > 0:
         body = _paragraphs(lines, 0, marks[0][0], para_mode, drop_page_numbers)
         chars = sum(len(p) for p in body)
@@ -749,10 +786,16 @@ def split_chapters(text: str, fallback_title: str, mode: str = "auto",
         is_preface = chars >= 20 and ((first_seq is None or first_seq > 1) or chars < 3000)
         if is_preface:
             chapters.append(Chapter("前言", 2, body))
+        elif body:
+            # 不单独成前言时，首章之前的正文必须并入第一章；以前这里直接
+            # 不保存 body，长卷首语会被静默丢掉。
+            lead_paras = list(body)
 
     for idx, (line_no, level, title) in enumerate(marks):
         end = marks[idx + 1][0] if idx + 1 < len(marks) else len(lines)
         body = _paragraphs(lines, line_no + 1, end, para_mode, drop_page_numbers)
+        if idx == 0 and lead_paras:
+            body = lead_paras + body
         chapters.append(Chapter(_clean_title(title), level, body))
 
     stats["rule"] = "heading+llm" if (llm_info and llm_info.get("used")) else "heading"
